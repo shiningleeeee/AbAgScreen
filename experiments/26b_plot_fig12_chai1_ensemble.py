@@ -1,9 +1,9 @@
 """
-Render pure-vector SVG figure: results/fig12_boltz2_vs_chai1_ensemble.svg
+Render pure-vector SVG figure: results/figures/fig12_boltz2_vs_chai1_ensemble.svg
   - Panel A: Boltz-2 vs Chai-1 cross-interface ipTM scatter (GRAND_52, POS r=0.421 vs NEG r=0.137)
-  - Panel B: Per-panel (7 panels) & pooled cohort (with 10,000x bootstrap 95% CI) AUROC comparison
+  - Panel B: Per-panel (7 panels) & pooled cohort AUROC (10,000x antibody-cluster bootstrap 95% CI)
   - Panel C: Exact same-scorer <5 A 3D Epitope Recovery (oracle-4 F1) across all 19 PDB positives
-             (Boltz-2 protein-only 6/19 vs Chai-1 8/19 vs Dual-Model Union 12/19 at F1 >= 0.40!)
+             (all counts loaded dynamically from results/tables/grand52_cluster_bootstrap_audit.json)
 Policy: SVG ONLY (NO PNG!), svg.fonttype = 'path' for crisp cross-device vector rendering.
 """
 import json
@@ -15,6 +15,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+ROOT = Path(__file__).resolve().parent.parent
+TABLES_DIR = ROOT / "results" / "tables"
+FIG_DIR = ROOT / "results" / "figures"
+
 plt.rcParams.update({
     "svg.fonttype": "path",
     "font.family": "DejaVu Sans",
@@ -25,9 +29,10 @@ plt.rcParams.update({
     "axes.spines.right": False,
 })
 
-m = pd.read_csv("results/grand52_boltz2_chai1_merged.csv")
-summ = json.loads(Path("results/dual_model_bootstrap_summary.json").read_text())
-edf = pd.read_csv("results/grand52_epitope_head_to_head.csv")
+m = pd.read_csv(TABLES_DIR / "grand52_boltz2_chai1_merged.csv")
+summ = json.loads((TABLES_DIR / "dual_model_bootstrap_summary.json").read_text(encoding="utf-8"))
+audit = json.loads((TABLES_DIR / "grand52_cluster_bootstrap_audit.json").read_text(encoding="utf-8"))
+edf = pd.read_csv(TABLES_DIR / "grand52_epitope_head_to_head.csv")
 
 fig = plt.figure(figsize=(17.6, 5.9))
 gs = fig.add_gridspec(1, 3, width_ratios=[1.02, 1.28, 1.25], wspace=0.30, left=0.048, right=0.985, top=0.845, bottom=0.165)
@@ -101,7 +106,7 @@ for key, _, kind in items:
         v_b2.append(vs["b2"]); v_c1.append(vs["c1"]); v_en.append(vs["prank50"])
         lo_en.append(np.nan); hi_en.append(np.nan); p_en.append(np.nan)
     else:
-        cm = summ["cohorts"][key]["metrics"]
+        cm = audit["cohorts"][key]["antibody_cluster_bootstrap"]["metrics"]
         v_b2.append(cm["b2_iptm_best"]["auroc"])
         v_c1.append(cm["c1_iptm_best"]["auroc"])
         v_en.append(cm["ens_prank_best"]["auroc"])
@@ -129,15 +134,23 @@ axB.axhline(0.50, color="#666666", ls="--", lw=0.9)
 axB.set_xticks(xb)
 axB.set_xticklabels([lb for _, lb, _ in items], fontsize=6.8, rotation=24, ha="right")
 axB.set_ylim(0.18, 1.13)
-axB.set_ylabel("ROC-AUC (error bars = 10,000x boot 95% CI)")
+axB.set_ylabel("ROC-AUC (95% CI = 10,000x Ab-cluster boot)")
 axB.set_title("B. Per-Panel & Pooled AUROC (Zero-Tuning 50/50 Rank)")
 axB.text(2.0, 1.08, "Per-panel (C1 beats B2 on 4/5 EBV; lags CHIKV)", ha="center", fontsize=6.8, color="#455A64", style="italic")
-axB.text(9.0, 1.08, "Pooled cohorts (p > 0.5)", ha="center", fontsize=6.8, color="#455A64", style="italic")
+axB.text(9.0, 1.08, "Pooled cohorts (p_cluster >= 0.63)", ha="center", fontsize=6.8, color="#455A64", style="italic")
 axB.legend(loc="lower left", fontsize=7.1, frameon=True, framealpha=0.92)
 
 # ---- Panel C: Exact same-scorer 19-PDB <5A 3D Epitope Recovery (oracle-4 F1) ----
 axC = fig.add_subplot(gs[0, 2])
-# Sort by panel order, drop exact 0/0 rows? No — show ALL 19 transparently!
+ep_all = audit["epitope_top1_vs_oracle4"]["all_19_pdb_positives"]
+ep_post = audit["epitope_top1_vs_oracle4"]["post_cutoff_2024_2026"]
+b2_or4 = ep_all["oracle4_f1_ge_040"]["boltz2"]
+c1_or4 = ep_all["oracle4_f1_ge_040"]["chai1"]
+un_or4 = ep_all["oracle4_f1_ge_040"]["dual_union_oracle4"]
+un_or4_post = ep_post["oracle4_f1_ge_040"]["dual_union_oracle4"]
+un_top1 = ep_all["top1_f1_ge_040"]["dual_union_top1"]
+un_top1_post = ep_post["top1_f1_ge_040"]["dual_union_top1"]
+
 labels_c = []
 for r in edf.itertuples(index=False):
     star = "*" if not str(r.cutoff_status).startswith("pre_") else ""
@@ -147,8 +160,10 @@ for r in edf.itertuples(index=False):
 
 yc = np.arange(len(edf))[::-1]
 hc = 0.37
-axC.barh(yc + hc/2, edf["b2_ep_oracle4"], height=hc, color="#4C78A8", label="Boltz-2 protein-only (6/19 >=0.40)", edgecolor="white", lw=0.35)
-axC.barh(yc - hc/2, edf["c1_ep_oracle4"], height=hc, color="#F58518", label="Chai-1 v2 protein-only (8/19 >=0.40)", edgecolor="white", lw=0.35)
+axC.barh(yc + hc/2, edf["b2_ep_oracle4"], height=hc, color="#4C78A8",
+         label=f"Boltz-2 protein-only ({b2_or4['count']}/{b2_or4['total']} >=0.40)", edgecolor="white", lw=0.35)
+axC.barh(yc - hc/2, edf["c1_ep_oracle4"], height=hc, color="#F58518",
+         label=f"Chai-1 v2 protein-only ({c1_or4['count']}/{c1_or4['total']} >=0.40)", edgecolor="white", lw=0.35)
 # Overlay Boltz-2 +NAG oracle-4 diamond markers on gp350 & gHgL
 gly_mask = edf["b2_gly_oracle4"].notna()
 axC.scatter(edf.loc[gly_mask, "b2_gly_oracle4"], yc[gly_mask.to_numpy()] + hc/2,
@@ -160,10 +175,19 @@ axC.set_yticks(yc)
 axC.set_yticklabels(labels_c, fontsize=7.0)
 axC.set_xlim(0.0, 0.92)
 axC.set_xlabel("3D Epitope F1 (<5 A heavy-atom, oracle of 4)")
-axC.set_title("C. 19-PDB Epitope Union: 6/19 -> 12/19 (F1 >= 0.40)")
-axC.text(0.415, 0.35, "F1=0.40\nDual union:\n12/19 (63%)\nPost-cutoff:\n8/11 (73%)",
-         fontsize=6.5, color="#1B5E20", va="bottom",
-         bbox=dict(boxstyle="round,pad=0.22", fc="#E8F5E9", ec="#A5D6A7", alpha=0.9))
+axC.set_title(
+    f"C. {un_or4['total']}-PDB Epitope Union (Oracle-4): "
+    f"{b2_or4['count']}/{b2_or4['total']} -> {un_or4['count']}/{un_or4['total']} (F1 >= 0.40)"
+)
+axC.text(
+    0.415, 0.35,
+    f"F1>=0.40 Oracle-4 union:\n"
+    f"All: {un_or4['count']}/{un_or4['total']} ({un_or4['pct']:.1f}%)\n"
+    f"Post-cutoff: {un_or4_post['count']}/{un_or4_post['total']} ({un_or4_post['pct']:.1f}%)\n"
+    f"Top-1 union: {un_top1['count']}/{un_top1['total']} ({un_top1_post['count']}/{un_top1_post['total']}*)",
+    fontsize=6.3, color="#1B5E20", va="bottom",
+    bbox=dict(boxstyle="round,pad=0.22", fc="#E8F5E9", ec="#A5D6A7", alpha=0.92),
+)
 axC.legend(loc="lower right", fontsize=6.4, frameon=True, framealpha=0.93)
 
 fig.suptitle(
@@ -172,13 +196,28 @@ fig.suptitle(
 )
 fig.text(
     0.5, 0.022,
-    "Pure-MSA comparison (Chai-1 use_esm_embeddings=False, 4 samples x 75 steps, 3 recycles, 0/52 failures). "
-    "Chai-1 rescues 4/4 EBV_gp350 without explicit NAGs & 2/3 CHIKV 2025 monomers; Boltz-2 wins CHIKV ranking, gH/gL 8tnt, and gp42 8tnn.",
-    ha="center", fontsize=8.2, color="#37474F", style="italic",
+    f"Pure-MSA comparison (Chai-1 use_esm_embeddings=False, 4 samples x 75 steps, 3 recycles, 0/52 failures). "
+    f"Oracle-4 union (post-hoc best of 4/model): {un_or4['count']}/{un_or4['total']} all, "
+    f"{un_or4_post['count']}/{un_or4_post['total']} post-cutoff; Top-1 union: {un_top1['count']}/{un_top1['total']} all, "
+    f"{un_top1_post['count']}/{un_top1_post['total']} post-cutoff.",
+    ha="center", fontsize=8.0, color="#37474F", style="italic",
 )
 
-out_svg = Path("results/fig12_boltz2_vs_chai1_ensemble.svg")
-fig.savefig(out_svg, format="svg")
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+out_svg = FIG_DIR / "fig12_boltz2_vs_chai1_ensemble.svg"
+fig.savefig(
+    out_svg,
+    format="svg",
+    metadata={
+        "Description": (
+            f"GRAND_52 Boltz-2 vs Chai-1 benchmark (audit synced): "
+            f"oracle4_union={un_or4['count']}/{un_or4['total']} ({un_or4['pct']:.1f}%), "
+            f"post_cutoff_oracle4_union={un_or4_post['count']}/{un_or4_post['total']} ({un_or4_post['pct']:.1f}%), "
+            f"top1_union={un_top1['count']}/{un_top1['total']} ({un_top1['pct']:.1f}%), "
+            f"post_cutoff_top1_union={un_top1_post['count']}/{un_top1_post['total']} ({un_top1_post['pct']:.1f}%)"
+        )
+    },
+)
 plt.close(fig)
 ET.fromstring(out_svg.read_text(encoding="utf-8"))
 print(f"Saved & XML-verified {out_svg} ({out_svg.stat().st_size/1024:.1f} KB)")

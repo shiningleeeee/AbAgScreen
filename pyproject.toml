@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abagscreen"
-version = "0.2.0"
+version = "0.2.1"
 description = "Two-stage antibody-antigen screening and epitope mapping pipeline combining sequence models (IgBert, ESM-2) with 3D co-folding (Boltz-2, Chai-1)."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -37,9 +37,13 @@ abagscreen-finetune = "abagscreen.finetune_fewshot:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+abagscreen = ["resources/*.json", "resources/templates/*.cif"]
+"abagscreen.resources" = ["*.json", "templates/*.cif"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v"
+addopts = "-v -rs"
 
 [tool.ruff]
 line-length = 120

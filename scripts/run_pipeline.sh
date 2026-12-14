@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # End-to-end runner: CSV -> [Stage 1 | --skip_stage1] -> Boltz-2.2.1 -> [optional Chai-1 v2] -> rank fusion.
 #
-# Example (Stage 1 + Boltz-2 + GFP decoy):
+# Example (Stage 1 + Boltz-2 + GFP decoy; add --use_msa_server to query remote ColabFold MSA):
 #   bash scripts/run_pipeline.sh \
 #     --input examples/sample_antibodies.csv \
 #     --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350" \
-#     --out_dir runs/demo --top_k 10 --gfp_decoy
+#     --out_dir runs/demo --top_k 10 --gfp_decoy --use_msa_server
 #
 # Example (Boltz-2 + Chai-1 dual-model workflow):
 #   bash scripts/run_pipeline.sh \
 #     --input examples/sample_antibodies.csv \
-#     --targets "EBV_gB EBV_gp350" --out_dir runs/demo_dual --top_k 5 --with_chai1
+#     --targets "EBV_gB EBV_gp350" --out_dir runs/demo_dual --top_k 5 --with_chai1 --use_msa_server
 set -euo pipefail
 
 STAGE1_PY="${STAGE1_PY:-python}"
@@ -28,7 +28,7 @@ STEPS=75
 RECYCLES=3
 MSA_SUBSAMPLE=256
 SEED=42
-USE_MSA_SERVER=1
+USE_MSA_SERVER=0
 DUAL_TPL=0
 ADD_NGLYCANS=0
 GFP_DECOY=0
@@ -56,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --with_chai1) WITH_CHAI1=1; shift ;;
     --use_prod) USE_PROD=1; shift ;;
     --skip_stage1) SKIP_STAGE1=1; shift ;;
+    --use_msa_server) USE_MSA_SERVER=1; shift ;;
     --no_msa_server) USE_MSA_SERVER=0; shift ;;
     --use_kernels) NO_KERNELS=0; shift ;;
     --dry_run) DRY_RUN=1; shift ;;
@@ -64,7 +65,11 @@ while [[ $# -gt 0 ]]; do
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
       echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
-      echo "       [--use_prod] [--skip_stage1] [--dry_run]"
+      echo "       [--use_prod] [--skip_stage1] [--use_msa_server | --no_msa_server]"
+      echo "       [--use_kernels] [--dry_run]"
+      echo "Note:  Remote MSA is OFF by default so private sequences are not sent externally."
+      echo "       Pass --use_msa_server to allow Boltz-2.2.1 to submit query sequences to its"
+      echo "       default remote ColabFold MSA endpoint (https://api.colabfold.com)."
       exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -76,7 +81,27 @@ if [[ -z "$INPUT" ]]; then
 fi
 
 run_cmd() {
-  echo "+ $*"
+  local display=()
+  local redact_next=0
+  local arg
+  for arg in "$@"; do
+    if [[ "$redact_next" == "1" ]]; then
+      local n_aa=${#arg}
+      local n_ch
+      n_ch=$(awk -F'|' '{print NF}' <<< "$arg")
+      display+=("<redacted_custom_ag:${n_ch}_chains,${n_aa}_chars>")
+      redact_next=0
+    elif [[ "$arg" == "--custom_ag" ]]; then
+      display+=("$arg")
+      redact_next=1
+    elif [[ "$arg" == --custom_ag=* ]]; then
+      local val="${arg#--custom_ag=}"
+      display+=("--custom_ag=<redacted_custom_ag:${#val}_chars>")
+    else
+      display+=("$arg")
+    fi
+  done
+  echo "+ ${display[*]}"
   if [[ "$DRY_RUN" == "0" ]]; then
     "$@"
   fi
@@ -86,7 +111,7 @@ mkdir -p "$OUT_DIR"
 
 # ---- Step 1: Stage-1 sequence scoring (or direct emit with --skip_stage1) ----
 S1_ARGS=(src/predict_v3.py --input "$INPUT" --out "$OUT_DIR/stage1_scores.csv"
-         --emit_boltz_dir "$OUT_DIR/boltz_yamls" --top_k "$TOP_K")
+         --emit_boltz_dir "$OUT_DIR/boltz_yamls" --clean_emit_dir --top_k "$TOP_K")
 if [[ -n "$CUSTOM_AG" ]]; then
   S1_ARGS+=(--custom_ag "$CUSTOM_AG")
 else
@@ -113,16 +138,25 @@ B_ARGS=(predict "$OUT_DIR/boltz_yamls" --out_dir "$OUT_DIR/boltz_out" --model bo
         --recycling_steps "$RECYCLES" --sampling_steps "$STEPS" --diffusion_samples "$SAMPLES"
         --max_parallel_samples 1 --num_subsampled_msa "$MSA_SUBSAMPLE" --seed "$SEED"
         --accelerator gpu --devices 1)
-if [[ "$USE_MSA_SERVER" == "1" ]]; then B_ARGS+=(--use_msa_server); fi
+if [[ "$USE_MSA_SERVER" == "1" ]]; then
+  echo "[NOTICE] Remote MSA enabled (--use_msa_server): Boltz-2.2.1 will submit query antibody and antigen sequences to its remote MSA server (default: https://api.colabfold.com)."
+  B_ARGS+=(--use_msa_server)
+else
+  echo "[INFO] Remote MSA is OFF (default). Boltz-2.2.1 will run without submitting query sequences externally (pass --use_msa_server to enable remote ColabFold MSA)."
+fi
 if [[ "$NO_KERNELS" == "1" ]]; then B_ARGS+=(--no_kernels); fi
 
 echo "=== [Stage 2a] Boltz-2.2.1 co-folding ==="
 run_cmd "$BOLTZ_BIN" "${B_ARGS[@]}"
 
 echo "=== [Stage 2a Parse] Extracting strict protein-only ipTM, PAE & contacts ==="
-run_cmd "$STAGE1_PY" src/predict_v3.py \
-  --parse_boltz_dir "$OUT_DIR/boltz_out" \
-  --out "$OUT_DIR/boltz2_scores.csv"
+PARSE_ARGS=(src/predict_v3.py
+            --parse_boltz_dir "$OUT_DIR/boltz_out"
+            --out "$OUT_DIR/boltz2_scores.csv")
+if [[ -f "$OUT_DIR/stage2_manifest.csv" ]] || [[ "$DRY_RUN" == "1" ]]; then
+  PARSE_ARGS+=(--manifest_csv "$OUT_DIR/stage2_manifest.csv")
+fi
+run_cmd "$STAGE1_PY" "${PARSE_ARGS[@]}"
 
 # ---- Step 2b (Optional): Chai-1 v2 (reusing Boltz-2 MSAs) + dual-model rank fusion ----
 if [[ "$WITH_CHAI1" == "1" ]]; then

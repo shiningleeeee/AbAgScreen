@@ -1,0 +1,195 @@
+{
+  "config_name": "default_release_hybrid_v3 (3x v3_msmc_fam_full + 5x v3_dual_cdr_exp)",
+  "note": "Exact verification of the default released checkpoint pair (checkpoints/SHA256SUMS.txt, GitHub Release v0.1.0) on frozen C3 and external splits. Historical v3_results.json recorded v3_hybrid_ensemble using the non-_exp branch v3_dual_paired_igb_cdr (val_bal=0.6100 vs 0.6099, TestC3=0.6035); this audit verifies the actual shipped default pair (v3_msmc_fam_full + v3_dual_cdr_exp) without modifying historical v3_results.json.",
+  "blend_weights": {
+    "w_msmc": 0.45,
+    "w_dual": 0.55
+  },
+  "checkpoint_sha256": {
+    "v3_msmc_fam_full_seed102.pt": "30649b6a5a699f55f6dd805dab474911b642ce32ba494cf2383c0cc8b5af8871",
+    "v3_msmc_fam_full_seed202.pt": "e14636e0c75fbed92e2c86f473b78eb9ca87310cf14f193e7118f0d0739a9094",
+    "v3_msmc_fam_full_seed42.pt": "9aa3d547469f4b699f1f76f74050aee90198f929faa11aa2177c5f402c2fce59",
+    "v3_dual_cdr_exp_seed102.pt": "dd29553a4bea95f2cf69872e7f54bca98f975313e4fb71a392d8b651f19cc3d9",
+    "v3_dual_cdr_exp_seed202.pt": "1b54bdffdbf0cc7a5236bc8e6b652595d6bd68cc0524baad1d797ca84f31bc24",
+    "v3_dual_cdr_exp_seed302.pt": "b0c004b83bab1dbde0bed05d0bcaf7cd2f2ef93b2b116d25de084f105b27731e",
+    "v3_dual_cdr_exp_seed402.pt": "c246445cfc32718cf106c0f40e4d5d25d490b926ea2d071168a0ed2abbca9b97",
+    "v3_dual_cdr_exp_seed42.pt": "16105cbbcebc8762be3abc7e0bd8ca4ce642a0fa6c065db03a3134858a98e654"
+  },
+  "splits": {
+    "val_bal": {
+      "msmc_3seed": {
+        "n": 1158,
+        "n_pos": 579,
+        "n_neg": 579,
+        "auroc": 0.6004,
+        "auprc": 0.5918,
+        "f1": 0.5387,
+        "bacc": 0.5579
+      },
+      "dual_cdr_exp_5seed": {
+        "n": 1158,
+        "n_pos": 579,
+        "n_neg": 579,
+        "auroc": 0.6099,
+        "auprc": 0.5954,
+        "f1": 0.5521,
+        "bacc": 0.5769
+      },
+      "default_hybrid_045_055": {
+        "n": 1158,
+        "n_pos": 579,
+        "n_neg": 579,
+        "auroc": 0.6148,
+        "auprc": 0.602,
+        "f1": 0.5468,
+        "bacc": 0.5777
+      }
+    },
+    "test_bal": {
+      "msmc_3seed": {
+        "n": 1166,
+        "n_pos": 583,
+        "n_neg": 583,
+        "auroc": 0.6202,
+        "auprc": 0.6201,
+        "f1": 0.5414,
+        "bacc": 0.5729
+      },
+      "dual_cdr_exp_5seed": {
+        "n": 1166,
+        "n_pos": 583,
+        "n_neg": 583,
+        "auroc": 0.592,
+        "auprc": 0.5931,
+        "f1": 0.4966,
+        "bacc": 0.5532
+      },
+      "default_hybrid_045_055": {
+        "n": 1166,
+        "n_pos": 583,
+        "n_neg": 583,
+        "auroc": 0.6075,
+        "auprc": 0.6093,
+        "f1": 0.5029,
+        "bacc": 0.5626
+      }
+    },
+    "test_clean_no_pept": {
+      "msmc_3seed": {
+        "n": 1125,
+        "n_pos": 569,
+        "n_neg": 556,
+        "auroc": 0.6233,
+        "auprc": 0.6287,
+        "f1": 0.547,
+        "bacc": 0.5768
+      },
+      "dual_cdr_exp_5seed": {
+        "n": 1125,
+        "n_pos": 569,
+        "n_neg": 556,
+        "auroc": 0.5916,
+        "auprc": 0.5967,
+        "f1": 0.4965,
+        "bacc": 0.5524
+      },
+      "default_hybrid_045_055": {
+        "n": 1125,
+        "n_pos": 569,
+        "n_neg": 556,
+        "auroc": 0.6085,
+        "auprc": 0.6142,
+        "f1": 0.504,
+        "bacc": 0.5641
+      }
+    },
+    "test_sabdab_bal": {
+      "msmc_3seed": {
+        "n": 402,
+        "n_pos": 201,
+        "n_neg": 201,
+        "auroc": 0.6506,
+        "auprc": 0.6336,
+        "f1": 0.5445,
+        "bacc": 0.5796
+      },
+      "dual_cdr_exp_5seed": {
+        "n": 402,
+        "n_pos": 201,
+        "n_neg": 201,
+        "auroc": 0.6568,
+        "auprc": 0.638,
+        "f1": 0.5959,
+        "bacc": 0.6119
+      },
+      "default_hybrid_045_055": {
+        "n": 402,
+        "n_pos": 201,
+        "n_neg": 201,
+        "auroc": 0.6596,
+        "auprc": 0.6415,
+        "f1": 0.5879,
+        "bacc": 0.6095
+      }
+    },
+    "eval_absci": {
+      "homology_audit_note": "MMseqs2 (-s 7.5, qcov >= 0.3) max antigen identity vs train_pos_strict: azgp1-a=0.397, chi3l2=no_hit (previously stored as 0.0), il36ra=1.000 (seen antigen).",
+      "by_target": {
+        "azgp1-a": {
+          "n": 95,
+          "n_pos": 83,
+          "n_neg": 12,
+          "msmc_auroc": 0.5331,
+          "dual_exp_auroc": 0.4167,
+          "default_hybrid_auroc": 0.4769
+        },
+        "chi3l2": {
+          "n": 187,
+          "n_pos": 66,
+          "n_neg": 121,
+          "msmc_auroc": 0.715,
+          "dual_exp_auroc": 0.9308,
+          "default_hybrid_auroc": 0.8698
+        },
+        "il36ra": {
+          "n": 187,
+          "n_pos": 73,
+          "n_neg": 114,
+          "msmc_auroc": 0.3916,
+          "dual_exp_auroc": 0.8588,
+          "default_hybrid_auroc": 0.8439
+        }
+      },
+      "mean_target_auroc": {
+        "msmc": 0.5466,
+        "dual_exp": 0.7354,
+        "default_hybrid": 0.7302
+      }
+    },
+    "eval_abbd": {
+      "by_pdb": {
+        "1n8z": {
+          "n": 24,
+          "n_pos": 12,
+          "n_neg": 12,
+          "msmc_auroc": 0.5903,
+          "dual_exp_auroc": 0.6944,
+          "default_hybrid_auroc": 0.6806
+        },
+        "4fqi": {
+          "n": 500,
+          "n_pos": 250,
+          "n_neg": 250,
+          "msmc_auroc": 0.6124,
+          "dual_exp_auroc": 0.6406,
+          "default_hybrid_auroc": 0.6317
+        }
+      },
+      "mean_pdb_auroc": {
+        "msmc": 0.6014,
+        "dual_exp": 0.6675,
+        "default_hybrid": 0.6562
+      }
+    }
+  }
+}

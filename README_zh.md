@@ -43,7 +43,9 @@ bash scripts/setup_envs.sh              # 安装 Stage 1 与 Boltz-2.2.1
 WITH_CHAI1=1 bash scripts/setup_envs.sh # 额外创建 Chai-1 v2 独立虚拟环境
 ```
 
-上游公开权重（`facebook/esm2_t33_650M_UR50D`、`Exscientia/IgBert`、`Boltz-2` 及可选 `Chai-1 v2`）会在首次推理时自动下载。如需容器部署，可使用 [Dockerfile](Dockerfile)。
+上游公开权重（`facebook/esm2_t33_650M_UR50D`、`Exscientia/IgBert`、`Boltz-2` 及可选 `Chai-1 v2`）会在首次推理时自动下载。内置参考抗原 JSON 与 4 个 apo 模板已随包打包至 `abagscreen.resources`，离开仓库根目录也能直接调用 `abagscreen-predict` / `abagscreen-finetune`（Stage-1 `.pt` 权重仍通过 `--checkpoint_dir` 指定）。容器部署可使用 [Dockerfile](Dockerfile)（已配 `.dockerignore` 排除运行输出、权重与本地数据）。
+
+> **权重校验与反序列化安全提示**：下载权重后请先执行 `sha256sum -c checkpoints/SHA256SUMS.txt` 或 `python scripts/check_release.py` 校验完整性；自定义 `.pt`（`torch.load(..., weights_only=False)`）与 `.pkl`（`pickle.load`）仅应加载可信且已校验来源的文件。
 
 ---
 
@@ -65,10 +67,10 @@ export CHAI1_PY=/path/to/.venv_chai1/bin/python   # 仅在使用 --with_chai1 �
 bash scripts/run_pipeline.sh \
   --input examples/sample_antibodies.csv \
   --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350 CHIKV_E2_AB_trimer" \
-  --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1
+  --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1 --use_msa_server
 ```
 
-附加 `--dry_run` 可仅打印待执行命令；已知结合抗体做表位定位时可附加 `--skip_stage1`。分步调用、自定义抗原（`--custom_ag`）及实验性少样本微调（`src/finetune_fewshot.py` → `--custom_dual_dir` / `--custom_probe_pkl`）见 [examples/expected_workflow.md](examples/expected_workflow.md)。
+**外部 MSA 服务提示**：`scripts/run_pipeline.sh` **默认关闭远程 MSA**，防止未公开序列在未经确认时外发。需要调用 Boltz-2.2.1 默认远程 ColabFold MSA 服务（`https://api.colabfold.com`）时，请显式附加 `--use_msa_server`；离线或本地 MSA 场景直接省略该参数即可。`--custom_ag` 原文序列在包装脚本日志中会自动脱敏。附加 `--dry_run` 可仅打印待执行命令；已知结合抗体做表位定位时可附加 `--skip_stage1`。分步调用、自定义抗原及实验性少样本微调见 [examples/expected_workflow.md](examples/expected_workflow.md)。
 
 ---
 
@@ -88,16 +90,20 @@ bash scripts/run_pipeline.sh \
 
 ## 基准结果摘要
 
-完整实验记录、逐面板明细与 `v0.2.0` 聚类 Bootstrap 复核见 [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md) 与 `results/tables/grand52_cluster_bootstrap_audit.json`。
+完整实验记录、逐面板明细与 `v0.2.0`/`v0.2.1` 复核审计见 [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md)、`results/tables/v3_default_hybrid_audit.json` 与 `results/tables/grand52_cluster_bootstrap_audit.json`。
 
 - **Stage 1（`C3` 序列相似度控制：抗原 `<40%`、抗体 `<85%` 且节点度平衡；上游基础模型预训练语料不可完全核验）**：
   - 随机划分 AUROC 为 `0.7929`，`C3` 划分下为 `0.5767`（单链对照 `ab_only = ag_only = 0.5000`）。
-  - `MultiSAAI-MC v3` 在 `TestC3` 为 `0.6202`（`SAbC3 = 0.6505`）；`CDR-DualEncoder v3` 在 `SAbC3` 为 `0.6568`（外部 `AbSci chi3l2 = 0.9308`）；混合集成 `v3_hybrid (0.45 / 0.55)` 为 `TestC3 = 0.6035`、`SAbC3 = 0.6568`（在 `TestC3` 上未优于最优单模型）。
+  - **默认发布配置与历史配置分栏**（均在冻结 `TestC3 [n=1,166]` / `SAbC3 [n=402]` / `AbSci [n=469]` 上验证）：
+    - `MultiSAAI-MC v3`（发布 3-seed，`v3_msmc_fam_full_seed*.pt`）：`TestC3 = 0.6202`、`SAbC3 = 0.6506`、`AbSci` 三子集 `0.5331 / 0.7150 / 0.3916`（均值 `0.5466`）。
+    - `CDR-DualEncoder v3`（发布 5-seed，`v3_dual_cdr_exp_seed*.pt`）：`TestC3 = 0.5920`、`SAbC3 = 0.6568`、`AbSci` 三子集 `azgp1-a (n=95) = 0.4167`、`chi3l2 (n=187, MMseqs2 无命中) = 0.9308`、`il36ra (n=187, 训练集可见抗原) = 0.8588`（三子集均值 `0.7354`）。
+    - **当前默认发布混合（`0.45 / 0.55`：`v3_msmc_fam_full + v3_dual_cdr_exp`，见 `v3_default_hybrid_audit.json`）**：`ValC3 = 0.6148`、**`TestC3 = 0.6075`**、**`SAbC3 = 0.6596`**、`AbSci` 三子集 `0.4769 / 0.8698 / 0.8439`（均值 `0.7302`）。
+    - 历史归档混合（`v3_results.json`，使用无 `_exp` 分支 `v3_dual_paired_igb_cdr`）：`ValC3 = 0.6158`、`TestC3 = 0.6035`、`SAbC3 = 0.6568`、`AbSci` 均值 `0.7204`。两套混合在 `TestC3` 上均未优于单模型 `MultiSAAI-MC v3`。
   - 在 230 个未见结构上，已测序列模型对同抗原匹配与错配抗体的表位区分差值 `Δ ≈ 0.000`。
-- **Stage 2（`GRAND_52`：52 组复合物 / 26 株独特抗体，以下区间与 `p` 值采用按抗体 `ab_key` 聚类的 10,000× 配对 Bootstrap）**：
+- **Stage 2（`GRAND_52`：52 组复合物，7 个面板各自正负平衡；26 个唯一 `ab_key` 簇的记录分布为 `7` 个 1正0负、`14` 个 1正1负 [全在 `NEW_28`]、`3` 个 1正2负、`2` 个 1正3负；以下区间与 `p` 值采用按 `ab_key` 整簇 10,000× 配对 Bootstrap）**：
   - `NEW_28`（独立队列，14 抗体簇）：Boltz-2 `0.7449`、Chai-1 `0.5510`、50/50 面板秩融合 `0.6990` `[0.490, 0.916]`（`Δ = -0.0459, p = 0.740`）。
   - `GRAND_52`（全部 7 面板，26 抗体簇）：Boltz-2 `0.6509`、Chai-1 `0.5680`、双模型融合 `0.6820` `[0.551, 0.811]`（`Δ = +0.0311, p = 0.695`）。
-  - `GRAND_POST_45`（24 抗体簇）：Boltz-2 `0.6842`、Chai-1 `0.6518`、双模型融合 `0.7206` `[0.582, 0.861]`（`p = 0.633`）；`NEW_POST_23`（14 抗体簇）融合为 `0.7738` `[0.559, 1.000]`（`p = 0.909`）。小样本下双模型相对单模型的差值均未达统计显著。
+  - `GRAND_POST_45`（24 抗体簇）：Boltz-2 `0.6842`、Chai-1 `0.6518`、沿用全表排名的子集融合 `0.7206` `[0.582, 0.861]`（`p = 0.633`；仅在保留 45 行内重排为 `0.7136` `[0.572, 0.858]`, `p = 0.680`）；`NEW_POST_23`（14 抗体簇）融合为 `0.7738` `[0.559, 1.000]`（`p = 0.909`）。各队列彼此重叠，小样本下双模型相对单模型的差值均未达统计显著。
 - **3D `<5 Å` 表位恢复（19 个 PDB 阳性，其中截断后 2024–2026 为 12 个；纯蛋白模式）**：
   - **Top-1（盲选首位模型）**：`F1 ≥ 0.40` 下 Boltz-2 为 `3/19 (15.8%)`，Chai-1 为 `4/19 (21.1%)`，两者并集 `6/19 (31.6%)`（截断后 `4/12 = 33.3%`）；`F1 ≥ 0.30` 下分别为 `4/19`、`8/19`、并集 `10/19 (52.6%)`（截断后 `6/12 = 50.0%`）。
   - **Oracle-4（4 采样候选生成上限，`F1 ≥ 0.40`）**：Boltz-2 `6/19 (31.6%)`、Chai-1 `8/19 (42.1%)`、双模型并集 `12/19 (63.2%)`（截断后 `8/12 = 66.7%`）；叠加 apo 模板与三聚体构象后多条件 oracle 覆盖 `15/19 (78.9%)`。Oracle 反映候选构象生成上限，不能等同于盲选 Top-1 准确率。
@@ -106,7 +112,7 @@ bash scripts/run_pipeline.sh \
 
 ## 已知局限与负结果
 
-- **GFP 诱饵**：直接做 `1.0 × GFP` 扣分在正常抗体上反而拉低排序（`NEW_POST_23: 0.746 -> 0.627, p = 0.042`），默认仍按 `ab_ag_iptm_best` 排序，GFP 仅作多样本黏性告警（`HIGH_STICKY`）。
+- **GFP 诱饵**：直接做 `1.0 × GFP` 扣分在正常抗体上反而拉低排序（`NEW_POST_23: 0.746 -> 0.627`，行级抽样 `p = 0.042`），默认仍按 `ab_ag_iptm_best` 排序，GFP 仅作多样本黏性告警（`HIGH_STICKY`）。
 - **BSA（`3V03`）诱饵**：与 GFP 无正相关（`r = -0.147`）且在 C1/C2 均拉低 AUROC，已弃用。
 - **共价 N-糖基（`--add_nglycans`）**：能改善 `EBV_gp350` 表位定位（`3/4` 恢复），但会拉低二分类排序 AUROC（`gp350: 0.680 -> 0.480`、`gH/gL: 0.889 -> 0.667`）。
 - **辅助界面物理指标**：盐桥与糖基冲突回避在无模板 Boltz-2 上有提升，但在三聚体和 Chai-1 坐标上未能复现；`dSASA`、原子碰撞与疏水比例在 `NEW_28` 上失效，仅作辅助列输出。
@@ -119,7 +125,7 @@ bash scripts/run_pipeline.sh \
 ## 测试与协议
 
 ```bash
-pytest -v
+pytest -v -rs
 python scripts/check_release.py --allow-missing-checkpoints
 ```
 

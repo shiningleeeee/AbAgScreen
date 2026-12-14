@@ -42,14 +42,72 @@ from sklearn.preprocessing import StandardScaler
 
 try:
     from .features import annotate_cdr_approx
-    from .predict_v3 import clean_seq, embed_esm2, embed_paired_igbert, validate_antibody_dataframe
+    from .predict_v3 import (
+        clean_seq,
+        embed_esm2,
+        embed_paired_igbert,
+        resolve_ref_json,
+        validate_antibody_dataframe,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from features import annotate_cdr_approx
-    from predict_v3 import clean_seq, embed_esm2, embed_paired_igbert, validate_antibody_dataframe
+    from predict_v3 import (
+        clean_seq,
+        embed_esm2,
+        embed_paired_igbert,
+        resolve_ref_json,
+        validate_antibody_dataframe,
+    )
 
 FEATURE_SPEC_V3 = "paired_igbert_esm2_v3"
 HEAD_PARAM_NAMES = ("ab_net.6.weight", "ab_net.6.bias", "scale", "bias")
+
+
+def validate_binary_labels(values, source: str = "input", allow_numeric_exact_float: bool = False) -> np.ndarray:
+    """Strictly validate binary {0, 1} labels BEFORE casting to int.
+
+    Rejects missing/NaN values, booleans, fractional values (e.g. 0.8, 1.2), and out-of-range
+    values, reporting the source file, 0-based row index, and offending value.
+    """
+    out: list[int] = []
+    for idx, raw in enumerate(values):
+        if raw is None or isinstance(raw, (bool, np.bool_)):
+            raise ValueError(
+                f"Invalid label in {source} at row {idx}: {raw!r} (expected exact binary 0 or 1, not {type(raw).__name__})."
+            )
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s == "":
+                raise ValueError(f"Missing/empty label in {source} at row {idx}.")
+            if s not in ("0", "1"):
+                raise ValueError(
+                    f"Invalid label in {source} at row {idx}: {raw!r} (must be exact binary '0' or '1', no decimals or text)."
+                )
+            out.append(int(s))
+            continue
+        try:
+            is_na = bool(pd.isna(raw))
+        except Exception:
+            is_na = False
+        if is_na:
+            raise ValueError(f"Missing/NaN label in {source} at row {idx}.")
+        if isinstance(raw, (int, np.integer)):
+            iv = int(raw)
+            if iv not in (0, 1):
+                raise ValueError(f"Out-of-range label in {source} at row {idx}: {raw!r} (expected 0 or 1).")
+            out.append(iv)
+            continue
+        if isinstance(raw, (float, np.floating)):
+            fv = float(raw)
+            if allow_numeric_exact_float and np.isfinite(fv) and fv in (0.0, 1.0):
+                out.append(int(fv))
+                continue
+            raise ValueError(
+                f"Non-integer/fractional label in {source} at row {idx}: {raw!r} (expected exact integer 0 or 1)."
+            )
+        raise ValueError(f"Unsupported label type in {source} at row {idx}: {raw!r} ({type(raw).__name__}).")
+    return np.asarray(out, dtype=int)
 
 
 def cluster_clonotypes_greedy(vhs: list[str], thr: float = 0.85) -> np.ndarray:
@@ -264,7 +322,7 @@ def evaluate_forgetting_guard(
             "drop_auroc": None,
             "max_forgetting": float(max_forgetting),
         }
-    yv = np.asarray(y_val, dtype=int)
+    yv = validate_binary_labels(y_val, source=val_source or "val_set", allow_numeric_exact_float=True)
     if len(yv) < 2 or len(set(yv.tolist())) < 2:
         return {
             "status": "failed_invalid_val_set",
@@ -297,9 +355,28 @@ def evaluate_forgetting_guard(
     }
 
 
+def build_oof_dataframe(
+    df: pd.DataFrame,
+    y: np.ndarray,
+    groups: np.ndarray,
+    oof: dict[str, np.ndarray],
+    include_input_columns: bool = False,
+) -> pd.DataFrame:
+    """Build CV out-of-fold table omitting raw sequences and arbitrary input columns by default."""
+    if include_input_columns:
+        oof_df = df.drop(columns=[c for c in ("vh_c", "vl_c") if c in df.columns]).copy()
+        oof_df["label"] = y
+    else:
+        oof_df = pd.DataFrame({"name": df["name"].astype(str), "label": y})
+    oof_df["clonotype_group"] = groups
+    for nm, pred in oof.items():
+        oof_df[f"oof_{nm}"] = np.round(pred, 4)
+    return oof_df
+
+
 def _evaluate_val_csv(val_csv: Path, zs_mods, ft_mods, device: str, max_forgetting: float, require_guard: bool) -> dict:
     """Run independent general validation CSV (columns: vh, vl, ag_seq, label)."""
-    vdf = pd.read_csv(val_csv)
+    vdf = pd.read_csv(val_csv, dtype={"name": str, "label": str})
     for col in ("vh", "vl", "ag_seq", "label"):
         if col not in vdf.columns:
             raise ValueError(f"--val_csv missing required column '{col}' (expected: vh, vl, ag_seq, label)")
@@ -309,7 +386,7 @@ def _evaluate_val_csv(val_csv: Path, zs_mods, ft_mods, device: str, max_forgetti
         if pd.isna(raw_ag) or not str(raw_ag).strip():
             raise ValueError(f"Missing/empty 'ag_seq' in {val_csv} at row {idx}")
         ag_list.append("|".join(clean_seq(c) for c in str(raw_ag).split("|") if str(c).strip()))
-    y_val = vdf["label"].astype(int).to_numpy()
+    y_val = validate_binary_labels(vdf["label"].tolist(), source=str(val_csv))
     X_val = build_ab_features(vdf["vh_c"].tolist(), vdf["vl_c"].tolist(), device)
     unique_chains = sorted({c for ag in ag_list for c in ag.split("|")})
     esm_ag = embed_esm2(unique_chains, device=device)
@@ -349,18 +426,18 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--require_forgetting_guard", action="store_true",
                     help="Refuse to export neural weights unless --val_csv is provided and passes --max_forgetting")
     ap.add_argument("--save_best", action="store_true", help="Export best CV model if it beats zero-shot")
+    ap.add_argument("--include_input_columns", action="store_true",
+                    help="Include raw sequences and extra input columns in cv_oof_predictions.csv (omitted by default)")
+    ap.add_argument("--ref_json", default="auto",
+                    help="Reference antigen JSON path (default: auto -> repo or packaged resource)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
-    df = pd.read_csv(args.input)
+    df = pd.read_csv(args.input, dtype={"name": str, "label": str})
     if "label" not in df.columns:
         raise ValueError(f"Missing required column 'label' in {args.input}")
     df = validate_antibody_dataframe(df, source=str(args.input))
-    if df["label"].isna().any():
-        raise ValueError(f"Missing values in 'label' column of {args.input}")
-    y = df["label"].astype(int).to_numpy()
-    if not set(np.unique(y).tolist()).issubset({0, 1}):
-        raise ValueError(f"Column 'label' in {args.input} must contain only binary 0/1 values.")
+    y = validate_binary_labels(df["label"].tolist(), source=str(args.input))
     n_pos, n_neg = int((y == 1).sum()), int((y == 0).sum())
     print(f"Loaded {len(df)} labeled antibodies: {n_pos} positive, {n_neg} negative.")
     if n_pos < 2 or n_neg < 2:
@@ -368,9 +445,14 @@ def main(argv: list[str] | None = None):
     if n_pos < 5:
         print(f"[WARNING] Only n_pos={n_pos} (<5). Fine-tuning on small N risks overfitting; prefer zero_shot_dual or l2_probe.")
 
-    refs = json.loads(Path("data/processed/reference_viral_antigens.json").read_text(encoding="utf-8"))
     target_key = "custom_ag" if args.custom_ag else args.target
-    ag_str = args.custom_ag if args.custom_ag else refs[args.target]
+    if args.custom_ag:
+        ag_str = "|".join(clean_seq(c) for c in args.custom_ag.split("|") if str(c).strip())
+    else:
+        refs = json.loads(resolve_ref_json(args.ref_json).read_text(encoding="utf-8"))
+        if args.target not in refs:
+            raise KeyError(f"Unknown target key {args.target!r} in {args.ref_json}")
+        ag_str = refs[args.target]
     print(f"Target antigen: {target_key} (chains={[len(c) for c in ag_str.split('|')]})")
 
     groups = cluster_clonotypes_greedy(df["vh_c"].tolist(), thr=args.clonotype_thr)
@@ -517,10 +599,7 @@ def main(argv: list[str] | None = None):
         "exported_files": exported_files,
     }
     (out_dir / "cv_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    oof_df = df.copy()
-    oof_df["clonotype_group"] = groups
-    for nm, pred in oof.items():
-        oof_df[f"oof_{nm}"] = np.round(pred, 4)
+    oof_df = build_oof_dataframe(df, y, groups, oof, include_input_columns=bool(args.include_input_columns))
     oof_df.to_csv(out_dir / "cv_oof_predictions.csv", index=False)
 
 

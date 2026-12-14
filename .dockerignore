@@ -1,0 +1,40 @@
+# Exclude version control, local environments, checkpoints, run outputs, and private data from Docker context
+.git
+.github
+.gitignore
+.pytest_cache
+.ruff_cache
+.venv
+.venv*
+venv
+venv*
+**/__pycache__
+*.pyc
+*.pyo
+*.egg-info
+build/
+dist/
+
+# Runtime outputs, local caches, and large model weights
+runs/
+checkpoints/*.pt
+checkpoints/*.tar.gz
+data/raw/
+data/cache/
+boltz_out*/
+chai1_out*/
+
+# Prevent private/local scratch or tabular files from entering images
+scratch/
+blind_test*/
+tmp/
+tmp*/
+.env
+.env.*
+*.xlsx
+*.xls
+*.tsv
+*.png
+*.jpg
+*.jpeg
+*.pdf

@@ -55,7 +55,9 @@ bash scripts/setup_envs.sh              # Stage 1 + Boltz-2.2.1
 WITH_CHAI1=1 bash scripts/setup_envs.sh # Also create isolated Chai-1 v2 venv
 ```
 
-Upstream weights (`facebook/esm2_t33_650M_UR50D`, `Exscientia/IgBert`, `Boltz-2`, and optionally `Chai-1 v2`) download automatically on first run. A CUDA container build is provided in [Dockerfile](Dockerfile).
+Bundled reference antigen sequences (`reference_viral_antigens.json`) and the 4 apo mmCIF templates are packaged inside `abagscreen.resources`, so the `abagscreen-predict` / `abagscreen-finetune` entry points can run from outside the repository root (Stage-1 `.pt` checkpoints are external and passed via `--checkpoint_dir`). Upstream weights (`facebook/esm2_t33_650M_UR50D`, `Exscientia/IgBert`, `Boltz-2`, and optionally `Chai-1 v2`) download automatically on first run. A CUDA container build (with `.dockerignore` excluding run outputs, weights, and local files) is provided in [Dockerfile](Dockerfile).
+
+> **Checkpoint integrity & trust**: Always verify downloaded Stage-1 weights with `sha256sum -c checkpoints/SHA256SUMS.txt` (or `python scripts/check_release.py`) before inference. Loading custom `.pt` checkpoints (`torch.load(..., weights_only=False)`) or `.pkl` probes (`pickle.load`) should only be performed on trusted, integrity-verified files.
 
 ---
 
@@ -77,10 +79,10 @@ export CHAI1_PY=/path/to/.venv_chai1/bin/python   # needed only with --with_chai
 bash scripts/run_pipeline.sh \
   --input examples/sample_antibodies.csv \
   --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350 CHIKV_E2_AB_trimer" \
-  --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1
+  --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1 --use_msa_server
 ```
 
-Pass `--dry_run` to inspect commands without running them, or `--skip_stage1` to route experimentally confirmed binders straight to Stage-2 structure prediction and epitope mapping. See [examples/expected_workflow.md](examples/expected_workflow.md) for manual step-by-step CLI commands, custom antigens (`--custom_ag`), and experimental few-shot adaptation (`src/finetune_fewshot.py` -> `--custom_dual_dir` / `--custom_probe_pkl`).
+**External MSA notice**: `scripts/run_pipeline.sh` keeps remote MSA **OFF by default** so unpublished sequences are never transmitted externally without opt-in. Pass `--use_msa_server` to let Boltz-2.2.1 submit query antibody/antigen sequences to its default remote ColabFold MSA endpoint (`https://api.colabfold.com`), or omit it for offline/local-MSA runs. Custom antigen strings passed to `--custom_ag` are redacted in wrapper command logs. Pass `--dry_run` to inspect commands without running them, or `--skip_stage1` to route experimentally confirmed binders straight to Stage-2 structure prediction and epitope mapping. See [examples/expected_workflow.md](examples/expected_workflow.md) for manual step-by-step CLI commands, custom antigens (`--custom_ag`), and experimental few-shot adaptation (`src/finetune_fewshot.py` -> `--custom_dual_dir` / `--custom_probe_pkl`).
 
 ---
 
@@ -107,22 +109,31 @@ Detailed experimental provenance, per-panel tables, and the `v0.2.0` cluster-boo
 Stage-1 splits control sequence identity (`C3`: `<40%` antigen, `<85%` antibody) with balanced node degrees (`ab_only = ag_only = 0.5000`). Note that pretraining corpora of upstream foundation models (`ESM-2`, `IgBert`, `Boltz-2`, `Chai-1`) cannot be exhaustively audited for indirect overlap.
 
 - **Split sensitivity**: Naive random split AUROC is `0.7929` vs `0.5767` under `C3`, illustrating strong dependence on homology and split construction.
-- **v3 models**: `MultiSAAI-MC v3` (`TestC3 = 0.6202`, `SAbC3 = 0.6505`), `CDR-DualEncoder v3` (`TestC3 = 0.5920`, `SAbC3 = 0.6568`, `Core4 = 0.6258`, external `AbSci chi3l2 [0% train identity] = 0.9308`), and `v3_hybrid (0.45 / 0.55)` (`TestC3 = 0.6035`, `SAbC3 = 0.6568`). On `TestC3`, the hybrid does not exceed `MultiSAAI-MC v3` alone.
+- **Default released vs historical v3 configurations** (`TestC3 n = 1,166`, `SAbC3 n = 402`, `AbSci n = 469`; checkpoint SHA-256 verified in `results/tables/v3_default_hybrid_audit.json` alongside archival `results/tables/v3_results.json`):
+
+| Configuration | Checkpoint / Branch | `ValC3` (`n=1,158`) | `TestC3` (`n=1,166`) | `SAbC3` (`n=402`) | `AbSci` (`azgp1-a` / `chi3l2` / `il36ra`; mean) | Source table |
+|---|---|---:|---:|---:|---|---|
+| `MultiSAAI-MC v3` (3-seed, released) | `v3_msmc_fam_full_seed*.pt` | `0.6004` | **`0.6202`** | `0.6506` | `0.5331` / `0.7150` / `0.3916` (mean `0.5466`) | `v3_default_hybrid_audit.json` |
+| `CDR-DualEncoder v3` (5-seed, released) | `v3_dual_cdr_exp_seed*.pt` | `0.6099` | `0.5920` | `0.6568` | `0.4167` / `0.9308` / `0.8588` (mean `0.7354`) | `v3_default_hybrid_audit.json` |
+| **Default released hybrid (`0.45 / 0.55`)** | `v3_msmc_fam_full` + `v3_dual_cdr_exp` | `0.6148` | `0.6075` | **`0.6596`** | `0.4769` / `0.8698` / `0.8439` (mean `0.7302`) | `v3_default_hybrid_audit.json` |
+| Historical hybrid (`0.45 / 0.55`, archival) | `v3_msmc_fam_full` + `v3_dual_paired_igb_cdr` (non-`_exp`) | `0.6158` | `0.6035` | `0.6568` | `0.4759` / `0.8489` / `0.8363` (mean `0.7204`) | `v3_results.json` |
+
+  *AbSci denominators & MMseqs2 (`-s 7.5, qcov ≥ 0.3`) antigen homology vs `train_pos_strict`: `azgp1-a` (`n = 95`, `83/12`, max id `0.397`), `chi3l2` (`n = 187`, `66/121`, no MMseqs2 hit — previously stored as `0.0`), `il36ra` (`n = 187`, `73/114`, max id `1.000`, seen antigen). Neither hybrid exceeds standalone `MultiSAAI-MC v3` on `TestC3`.*
 - **Sequence-only antibody-conditioned epitope check**: Across 230 unseen structures, tested sequence models showed `Δ ≈ 0.000` between matched and mismatched antibodies on the same antigen (`0.6650 vs 0.6662` SAbDab C3; `0.6269 vs 0.6267` EBV/CHIKV), motivating Stage-2 3D co-folding.
 
 ### Stage 2 (Boltz-2.2.1 vs Chai-1 v2 on `GRAND_52`)
 
-Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 7 viral panels, `26` unique antibodies) using identical cached paired MSAs, `3` recycles, `75` steps, `4` samples, `seed = 42`, `0 / 52` failures (peak `16.35 GB` VRAM at `1,024 aa`; Chai-1 pure-MSA mode `use_esm_embeddings=False`). Confidence intervals and `p` values below use **10,000× antibody-cluster paired bootstrap (`cluster = ab_key`)** from `experiments/27_cluster_bootstrap_audit.py`:
+Evaluated on 52 complexes (`26` positive / `26` negative; all 7 viral panels are individually pos/neg balanced, while the `26` unique `ab_key` clusters contribute `1–4` rows each: `7` with `1+ / 0−`, `14` with `1+ / 1−` [all in `NEW_28`], `3` with `1+ / 2−`, and `2` with `1+ / 3−`) using identical cached paired MSAs, `3` recycles, `75` steps, `4` samples, `seed = 42`, `0 / 52` failures (peak `16.35 GB` VRAM at `1,024 aa`; Chai-1 pure-MSA mode `use_esm_embeddings=False`). Confidence intervals and `p` values below use **10,000× antibody-cluster paired bootstrap (`cluster = ab_key`)** from `experiments/27_cluster_bootstrap_audit.py`:
 
 | Subset | `n` (`pos/neg`, Ab clusters) | Boltz-2 `ipTM` | Chai-1 `ipTM` | 50/50 Dual Panel-Rank `[cluster 95% CI]` | `Δ` vs Boltz-2 `[95% CI]` (`p`) |
 |---|---:|---:|---:|---:|---:|
 | `C1_24` (initial cohort) | 24 (12/12, 12) | `0.5556` | `0.5972` | `0.6701` `[0.469, 0.844]` | `+0.1146` `[-0.164, +0.402]` (`0.390`) |
 | `NEW_28` (independent, 0 Ab overlap) | 28 (14/14, 14) | `0.7449` | `0.5510` | `0.6990` `[0.490, 0.916]` | `-0.0459` `[-0.306, +0.219]` (`0.740`) |
 | `GRAND_52` (all 7 panels) | 52 (26/26, 26) | `0.6509` | `0.5680` | `0.6820` `[0.551, 0.811]` | `+0.0311` `[-0.140, +0.202]` (`0.695`) |
-| `GRAND_POST_45` (post-cutoff + non-PDB) | 45 (19/26, 24) | `0.6842` | `0.6518` | `0.7206` `[0.582, 0.861]` | `+0.0364` `[-0.121, +0.205]` (`0.633`) |
-| `NEW_POST_23` (indep. post + non-PDB) | 23 (9/14, 14) | `0.7460` | `0.6587` | `0.7738` `[0.559, 1.000]` | `+0.0278` `[-0.237, +0.318]` (`0.909`) |
+| `GRAND_POST_45` (post-cutoff + non-PDB)* | 45 (19/26, 24) | `0.6842` | `0.6518` | `0.7206` `[0.582, 0.861]` | `+0.0364` `[-0.121, +0.205]` (`0.633`) |
+| `NEW_POST_23` (indep. post + non-PDB)* | 23 (9/14, 14) | `0.7460` | `0.6587` | `0.7738` `[0.559, 1.000]` | `+0.0278` `[-0.237, +0.318]` (`0.909`) |
 
-*Pooled dual-model deltas are not statistically significant at `n = 23–52` (`p ≥ 0.39`). Leave-one-panel-out sensitivity on `GRAND_52` spans `0.621–0.681` (Boltz-2) and `0.631–0.731` (dual panel-rank).*
+*Subsets overlap and are not five independent tests. Pooled dual-model deltas are not statistically significant (`p ≥ 0.39`). \*For post-cutoff subsets, `0.7206` (`GRAND_POST_45`) evaluates fixed full-panel ranks on the retained subset; recomputing within-panel ranks strictly inside the 45 retained rows gives `0.7136` `[0.572, 0.858]` (`p = 0.680`; `NEW_POST_23` stays `0.7738`). Leave-one-panel-out sensitivity on `GRAND_52` spans `0.621–0.681` (Boltz-2) and `0.631–0.731` (dual panel-rank).*
 
 - **Model complementarity**: `Boltz-2` and `Chai-1` correlate more on positives (`r = 0.421`) than on hard negatives (`r = 0.137`), with distinct raw `ipTM` scales (`Boltz-2` mean `0.670 / 0.577` vs `Chai-1` `0.231 / 0.204`). `Chai-1` ranked higher on 4/5 EBV panels, while `Boltz-2` led on CHIKV `E2|E1` monomers and `EBV_gp42`.
 - **Oligomer and apo-template modeling (`Boltz-2`)**: Modeling `CHIKV (E2[0:265])₃` as a homotrimer raised post-cutoff CHIKV AUROC from `0.444 / 0.333` to `0.7778`; adding the apo `5T1D` template to `EBV_gH|gL|gp42` recovered post-cutoff `9ivj` (`0/9 -> 13/23`, `F1 = 0.634`); adding `3FVC` to `EBV_gB` lifted AUROC from `0.500` to `0.688` (`0.875` post-cutoff), and domain trimers recovered `7fbi_3A3` (`F1 = 0.476`), `7fbi_3A5` (`0.522`), and `8yy6_Fab5` (`0.842`).
@@ -152,7 +163,7 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 
 ## Known Limitations and Negative Results
 
-- **GFP decoy subtraction**: Subtracting `1.0 × GFP ipTM` degraded ranking on non-sticky antibodies (`NEW_POST_23`: `0.746 -> 0.627`, `p = 0.042`). Default sort remains `ab_ag_iptm_best`, with GFP used as a multi-sample extreme-outlier flag (`HIGH_STICKY`).
+- **GFP decoy subtraction**: Subtracting `1.0 × GFP ipTM` degraded ranking on non-sticky antibodies (`NEW_POST_23`: `0.746 -> 0.627`, row-level bootstrap `p = 0.042`). Default sort remains `ab_ag_iptm_best`, with GFP used as a multi-sample extreme-outlier flag (`HIGH_STICKY`).
 - **BSA (`3V03`) decoy**: No positive correlation with GFP (`r = -0.147`) and lowered AUROC on C1 and C2; not included.
 - **Covalent N-glycans (`--add_nglycans`)**: Improved `<5 Å` epitope recovery on `EBV_gp350` (`3/4` structures rescued, including `9pf9`: `0.00 -> 0.39`), but reduced binary binder AUROC (`gp350`: `0.680 -> 0.480`, `gH/gL`: `0.889 -> 0.667`).
 - **Auxiliary interface features**: `+salt_bridges` and `-gly_hit_85A` improved un-templated Boltz-2 panels, but degraded on trimers and did not replicate on Chai-1 coordinates (`macro 0.491 / 0.479`); `dSASA`, clashes, and apolar fraction failed on `NEW_28`. Exported as auxiliary columns only.
@@ -184,10 +195,10 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 │   └── tables/                  # Benchmark CSVs & JSON audits (incl. cluster bootstrap)
 ├── examples/                    # Sample public PDB CSV and walkthrough
 ├── requirements/                # Portable specs and RTX 4090 pip freeze snapshots
-├── tests/                       # 27 unit and regression tests (pytest / unittest)
-├── docs/EXPERIMENT_LOGBOOK.md   # Archival benchmark logbook + v0.2.0 audit addendum
-├── Dockerfile                   # CUDA container build
-└── .github/workflows/ci.yml     # CI workflow
+├── tests/                       # Unit and regression tests (pytest -v -rs)
+├── docs/EXPERIMENT_LOGBOOK.md   # Archival benchmark logbook + v0.2.0/v0.2.1 audit addenda
+├── Dockerfile                   # CUDA container build (+ .dockerignore)
+└── .github/workflows/ci.yml     # CI workflow (tests, wheel install outside repo root, integrity check)
 ```
 
 ---
@@ -195,7 +206,7 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 ## Testing
 
 ```bash
-pytest -v
+pytest -v -rs
 python scripts/check_release.py --allow-missing-checkpoints
 ```
 

@@ -298,6 +298,7 @@ class TestV020Reliability(unittest.TestCase):
                 {"panel": "EBV_gB", "ab_key": "ab2"},
                 {"panel": "EBV_gB", "ab_key": "ab3"},
                 {"panel": "EBV_gB", "ab_key": "ab4"},
+                {"panel": "EBV_gB", "ab_key": "ab5"},
             ])
             b2 = pd.DataFrame([
                 {"panel": "EBV_gB", "ab_key": "ab2", "ab_ag_iptm_best": 0.45},
@@ -308,12 +309,15 @@ class TestV020Reliability(unittest.TestCase):
                 {"panel": "EBV_gB", "ab_key": "ab1", "c1_iptm_best": 0.35},
                 {"panel": "EBV_gB", "ab_key": "ab2", "c1_iptm_best": 0.15},
                 {"panel": "EBV_gB", "ab_key": "ab5", "c1_iptm_best": 0.40},  # C1_ONLY
+                {"panel": "EBV_gB", "ab_key": "ab_stale_old", "c1_iptm_best": 0.50},  # out-of-manifest stale row
             ])
             mf_p, b2_p, c1_p, out_p = root / "mf.csv", root / "b2.csv", root / "c1.csv", root / "fused.csv"
             mf.to_csv(mf_p, index=False); b2.to_csv(b2_p, index=False); c1.to_csv(c1_p, index=False)
 
             m = fuse_dual_model_scores(b2_p, c1_p, out_p, manifest_csv=mf_p).set_index("ab_key")
             self.assertEqual(len(m), 5)
+            self.assertNotIn("ab_stale_old", m.index)
+            self.assertTrue((root / "fused_out_of_manifest.csv").exists())
             self.assertEqual(m.loc["ab1", "fusion_status"], "BOTH_OK")
             self.assertEqual(m.loc["ab2", "fusion_status"], "BOTH_OK")
             self.assertEqual(m.loc["ab3", "fusion_status"], "B2_ONLY")
@@ -424,9 +428,23 @@ class TestV020Reliability(unittest.TestCase):
             self.assertEqual(set(mf["panel"]), {"EBV_gB"})
 
     def test_run_pipeline_sh_exit_codes(self):
-        bash = shutil.which("bash")
+        cands = []
+        git_bin = shutil.which("git")
+        if git_bin:
+            cands.append(str(Path(git_bin).resolve().parent.parent / "bin" / "bash.exe"))
+        if shutil.which("bash"):
+            cands.append(shutil.which("bash"))
+        bash = None
+        for cand in cands:
+            try:
+                chk = subprocess.run([cand, "--version"], capture_output=True, text=True)
+                if chk.returncode == 0:
+                    bash = cand
+                    break
+            except OSError:
+                continue
         if not bash:
-            self.skipTest("bash not available on PATH")
+            self.skipTest("usable bash not available on PATH")
         with tempfile.TemporaryDirectory() as td:
             # Single-model mode (--with_chai1 omitted) MUST exit 0 under set -e
             r1 = subprocess.run(

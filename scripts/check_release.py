@@ -73,22 +73,54 @@ def main() -> int:
             if pat.search(txt):
                 errors.append(f"Forbidden pattern ({desc}) in {p.relative_to(ROOT)}")
 
-    # 5. Verify checkpoint SHA-256 sums if present
+    # 5. Verify checkpoint manifest & SHA-256 sums strictly
     sums_f = ROOT / "checkpoints/SHA256SUMS.txt"
-    if sums_f.exists():
-        pts = sorted((ROOT / "checkpoints").glob("*.pt"))
-        if not pts and not args.allow_missing_checkpoints:
-            errors.append(
-                "No .pt checkpoints in checkpoints/ (pass --allow-missing-checkpoints for a lightweight checkout)."
-            )
-        for ln in sums_f.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
+    if not sums_f.exists():
+        errors.append("Missing checkpoints/SHA256SUMS.txt manifest.")
+    else:
+        expected_map: dict[str, str] = {}
+        for ln_no, raw_ln in enumerate(sums_f.read_text(encoding="utf-8").splitlines(), start=1):
+            ln = raw_ln.strip()
+            if not ln:
                 continue
-            expect, fname = ln.split()
-            fp = ROOT / "checkpoints" / fname
-            if fp.exists():
+            parts = ln.split()
+            if len(parts) != 2:
+                errors.append(f"Malformed SHA256SUMS.txt line {ln_no}: {raw_ln!r}")
+                continue
+            expect, fname = parts
+            if fname in expected_map:
+                errors.append(f"Duplicate entry in SHA256SUMS.txt: {fname}")
+                continue
+            expected_map[fname] = expect
+
+        if not expected_map:
+            errors.append("checkpoints/SHA256SUMS.txt contains no checkpoint entries.")
+        else:
+            ckpt_dir = ROOT / "checkpoints"
+            present_pts = {p.name for p in ckpt_dir.glob("*.pt")}
+            unlisted = sorted(present_pts - set(expected_map.keys()))
+            if unlisted:
+                errors.append(f"Unlisted .pt checkpoint file(s) in checkpoints/: {unlisted}")
+
+            missing = sorted(f for f in expected_map if not (ckpt_dir / f).exists())
+            present_listed = sorted(f for f in expected_map if (ckpt_dir / f).exists())
+
+            if not present_listed:
+                if not args.allow_missing_checkpoints:
+                    errors.append(
+                        f"Missing all {len(expected_map)} listed .pt checkpoints in checkpoints/ "
+                        "(pass --allow-missing-checkpoints for a lightweight checkout)."
+                    )
+            elif missing:
+                errors.append(
+                    f"Incomplete checkpoint set in checkpoints/: {len(present_listed)}/{len(expected_map)} "
+                    f"present, missing {len(missing)} file(s): {missing[:5]}"
+                )
+
+            for fname in present_listed:
+                fp = ckpt_dir / fname
                 got = hashlib.sha256(fp.read_bytes()).hexdigest()
-                if got != expect:
+                if got != expected_map[fname]:
                     errors.append(f"SHA-256 mismatch for checkpoints/{fname}")
 
     if errors:

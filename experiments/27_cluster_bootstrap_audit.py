@@ -1,9 +1,11 @@
 """
 Offline antibody-cluster bootstrap & Top-1 vs oracle-4 epitope audit on GRAND_52.
 
-Addresses within-antibody correlation in paired bootstrap (each antibody in GRAND_52
-appears in paired positive/negative rows across panels). Preserves all historical
-outputs untouched and writes a new audit table to:
+Addresses within-antibody correlation in paired bootstrap: the 7 panels in GRAND_52 are
+each positive/negative balanced (26 pos / 26 neg total), while the 26 unique `ab_key`
+clusters contribute 1 to 4 rows each (7 x 1pos/0neg, 14 x 1pos/1neg [all in NEW_28],
+3 x 1pos/2neg, 2 x 1pos/3neg). Preserves all historical outputs untouched and writes
+the audit table to:
   results/tables/grand52_cluster_bootstrap_audit.json
 
 Uses only Python standard library + NumPy so it runs without GPU or heavy dependencies.
@@ -12,7 +14,7 @@ from __future__ import annotations
 
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +52,27 @@ def roc_auc_exact(y: np.ndarray, s: np.ndarray) -> float:
 
 def norm_rank(x: np.ndarray) -> np.ndarray:
     return np.round((rankdata_average(x) - 0.5) / len(x), 10)
+
+
+def panel_norm_rank(panels: list[str], vals: np.ndarray) -> np.ndarray:
+    """Compute within-panel normalized ranks strictly over the retained subset rows."""
+    out = np.empty(len(vals), dtype=np.float64)
+    by_p: dict[str, list[int]] = defaultdict(list)
+    for i, p in enumerate(panels):
+        by_p[p].append(i)
+    for idxs in by_p.values():
+        arr_idx = np.asarray(idxs, dtype=np.int32)
+        out[arr_idx] = norm_rank(vals[arr_idx])
+    return out
+
+
+def summarize_cluster_composition(y: np.ndarray, clusters: list[str]) -> dict[str, int]:
+    """Count unique clusters by (n_pos, n_neg) label composition (e.g. '1pos_1neg')."""
+    by_c: dict[str, list[int]] = defaultdict(list)
+    for lbl, cl in zip(y.tolist(), clusters):
+        by_c[cl].append(int(lbl))
+    cnt = Counter((sum(v), len(v) - sum(v)) for v in by_c.values())
+    return {f"{p}pos_{n}neg": int(c) for (p, n), c in sorted(cnt.items())}
 
 
 def paired_cluster_bootstrap(
@@ -197,10 +220,14 @@ def main() -> None:
         "n_boot": 10000,
         "seed": 42,
         "note": (
-            "Each antibody in GRAND_52 appears in paired positive/negative rows across viral panels. "
-            "Antibody-cluster bootstrap resamples unique ab_key clusters with replacement and retains all "
-            "rows per cluster. Because panels also share target antigens (cross-clustering), leave-one-panel-out "
-            "sensitivity is reported alongside cluster bootstrap."
+            "All 7 viral panels in GRAND_52 are individually positive/negative balanced (26 pos / 26 neg total), "
+            "while the 26 unique ab_key clusters contain 1 to 4 rows each: 7 clusters with 1 pos / 0 neg, "
+            "14 with 1 pos / 1 neg (all in NEW_28), 3 with 1 pos / 2 neg, and 2 with 1 pos / 3 neg. "
+            "Antibody-cluster bootstrap resamples unique ab_key clusters with replacement and retains all rows "
+            "per cluster (allowing variable cluster sizes). Because panels also share target antigens, "
+            "leave-one-panel-out sensitivity is reported alongside cluster bootstrap. For post-cutoff subsets, "
+            "both fixed full-panel ranks (`ens_prank_best`) and ranks recomputed strictly within the retained "
+            "subset (`ens_prank_best_subset_recomputed`) are reported."
         ),
         "cohorts": {},
         "leave_one_panel_out_grand52": {},
@@ -211,12 +238,15 @@ def main() -> None:
     for sname, sub in subsets.items():
         y = np.array([int(r["label"]) for r in sub], dtype=np.int32)
         clusters = [r["ab_key"] for r in sub]
+        panels = [r["panel"] for r in sub]
         b2_best = np.array([float(r["iptm_best"]) for r in sub])
         b2_mean = np.array([float(r["iptm_mean"]) for r in sub])
         c1_best = np.array([float(r["c1_iptm_best"]) for r in sub])
         c1_mean = np.array([float(r["c1_iptm_mean"]) for r in sub])
         prank_best = np.array([float(r["ens_prank_best"]) for r in sub])
         prank_mean = np.array([float(r["ens_prank_mean"]) for r in sub])
+        prank_best_recomp = 0.5 * (panel_norm_rank(panels, b2_best) + panel_norm_rank(panels, c1_best))
+        prank_mean_recomp = 0.5 * (panel_norm_rank(panels, b2_mean) + panel_norm_rank(panels, c1_mean))
         pooled_rank_best = 0.5 * (norm_rank(b2_best) + norm_rank(c1_best))
 
         cands = {
@@ -226,14 +256,28 @@ def main() -> None:
             "c1_iptm_mean": c1_mean,
             "ens_prank_best": prank_best,
             "ens_prank_mean": prank_mean,
+            "ens_prank_best_subset_recomputed": prank_best_recomp,
+            "ens_prank_mean_subset_recomputed": prank_mean_recomp,
             "ens_pooled_rank_best": pooled_rank_best,
         }
         cl_res = paired_cluster_bootstrap(y, clusters, b2_best, cands, n_boot=10000, seed=42)
         rw_res = paired_row_bootstrap(y, b2_best, cands, n_boot=10000, seed=42)
-        audit["cohorts"][sname] = {"antibody_cluster_bootstrap": cl_res, "row_bootstrap_reference": rw_res}
+        comp = summarize_cluster_composition(y, clusters)
+        audit["cohorts"][sname] = {
+            "cluster_label_composition": comp,
+            "rank_scope_note": (
+                "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; "
+                "ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset."
+            ),
+            "antibody_cluster_bootstrap": cl_res,
+            "row_bootstrap_reference": rw_res,
+        }
 
-        print(f"\n[{sname}] n={cl_res['n_rows']} (pos={cl_res['n_pos']}, unique_ab_clusters={cl_res['n_clusters']}, single_class_dropped={cl_res['n_single_class_dropped']})")
-        for mk in ("b2_iptm_best", "c1_iptm_best", "ens_prank_best", "ens_pooled_rank_best"):
+        print(
+            f"\n[{sname}] n={cl_res['n_rows']} (pos={cl_res['n_pos']}, unique_ab_clusters={cl_res['n_clusters']}, "
+            f"composition={comp}, single_class_dropped={cl_res['n_single_class_dropped']})"
+        )
+        for mk in ("b2_iptm_best", "c1_iptm_best", "ens_prank_best", "ens_prank_best_subset_recomputed", "ens_pooled_rank_best"):
             c_m = cl_res["metrics"][mk]
             r_m = rw_res[mk]
             print(

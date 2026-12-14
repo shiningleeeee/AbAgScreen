@@ -6,9 +6,76 @@ Chai-1 v2 co-folding runner (`chai_lab==0.6.1`).
   - TorchScript cache, longest-first ordering, per-module CPU offload fallback, and resume-safe CSV output.
 """
 from __future__ import annotations
-import argparse, gc, hashlib, re, shutil, time
+import argparse, gc, hashlib, json, re, shutil, time
 from pathlib import Path
 import numpy as np, pandas as pd
+
+CHAI1_RUNNER_VERSION = "0.2.1"
+ID_STR_COLUMNS = ("job_id", "panel", "ab_key", "input_digest", "runner_version")
+
+
+def compute_chai1_job_digest(
+    records: list[tuple[str, str]],
+    recycles: int,
+    steps: int,
+    samples: int,
+    seed: int,
+    use_esm_embeddings: bool,
+    use_msa_server: bool,
+    runner_version: str = CHAI1_RUNNER_VERSION,
+) -> str:
+    """Compute a deterministic SHA-256 digest over FASTA sequences, inference config, and runner version."""
+    payload = {
+        "runner_version": str(runner_version),
+        "records": [[str(h), str(s).strip().upper()] for h, s in records],
+        "recycles": int(recycles),
+        "steps": int(steps),
+        "samples": int(samples),
+        "seed": int(seed),
+        "use_esm_embeddings": bool(use_esm_embeddings),
+        "use_msa_server": bool(use_msa_server),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def split_chai1_job_id(jid: str) -> tuple[str, str]:
+    """Split `<panel>__<ab_key>` without stripping user `pos_`/`neg_`/`decoy_` prefixes."""
+    if "__" not in jid:
+        return "default", jid
+    panel, tag = jid.split("__", 1)
+    if panel.upper() == "DECOY_GFP" and tag.startswith("decoy_"):
+        return panel, tag[len("decoy_"):]
+    return panel, tag
+
+
+def plan_chai1_resume(
+    existing_df: pd.DataFrame | None,
+    current_digests: dict[str, str],
+) -> tuple[dict[str, dict], list[dict], list[str]]:
+    """Classify previous `chai1_scores.csv` rows against the current batch's job digests.
+
+    Returns:
+      - `reusable`: `{job_id: row_dict}` where `job_id`, `input_digest`, and `runner_version` all match.
+      - `stale_rows`: historical rows whose `job_id` is NOT in the current batch (isolated out of current CSV).
+      - `invalidated_ids`: current-batch `job_id`s whose prior row had a missing or mismatched digest/version.
+    """
+    reusable: dict[str, dict] = {}
+    stale_rows: list[dict] = []
+    invalidated_ids: list[str] = []
+    if existing_df is None or len(existing_df) == 0:
+        return reusable, stale_rows, invalidated_ids
+    for rec in existing_df.to_dict("records"):
+        jid = str(rec.get("job_id", ""))
+        if jid not in current_digests:
+            stale_rows.append(rec)
+            continue
+        prev_dig = "" if pd.isna(rec.get("input_digest")) else str(rec.get("input_digest", "")).strip()
+        prev_ver = "" if pd.isna(rec.get("runner_version")) else str(rec.get("runner_version", "")).strip()
+        if prev_dig and prev_dig == current_digests[jid] and prev_ver == CHAI1_RUNNER_VERSION:
+            reusable[jid] = rec
+        else:
+            invalidated_ids.append(jid)
+    return reusable, stale_rows, invalidated_ids
 
 AA3 = {"ALA":"A","CYS":"C","ASP":"D","GLU":"E","PHE":"F","GLY":"G","HIS":"H","ILE":"I","LYS":"K","LEU":"L","MET":"M","ASN":"N","PRO":"P","GLN":"Q","ARG":"R","SER":"S","THR":"T","VAL":"V","TRP":"W","TYR":"Y"}
 POS_AT = {"LYS":{"NZ"}, "ARG":{"NH1","NH2","NE"}}
@@ -200,10 +267,46 @@ def main(argv: list[str] | None = None) -> None:
 
     out_root, out_csv = Path(args.out_dir), Path(args.out_csv)
     out_root.mkdir(parents=True, exist_ok=True); out_csv.parent.mkdir(parents=True, exist_ok=True)
-    rows = pd.read_csv(out_csv).to_dict("records") if out_csv.exists() else []
-    done = {str(r["job_id"]) for r in rows}
-    meta = sorted([(sum(len(s) for _, s in rc), fp, len(rc[0][1]), len(rc[1][1]), len(rc)-2)
-                   for fp in fastas for rc in [read_fasta_records(fp)] if len(rc) >= 3], key=lambda x: (-x[0], x[1].name))
+    meta = sorted(
+        [
+            (
+                sum(len(s) for _, s in rc),
+                fp,
+                len(rc[0][1]),
+                len(rc[1][1]),
+                len(rc) - 2,
+                compute_chai1_job_digest(
+                    rc, args.recycles, args.steps, args.samples, args.seed,
+                    args.use_esm_embeddings, args.use_msa_server,
+                ),
+            )
+            for fp in fastas
+            for rc in [read_fasta_records(fp)]
+            if len(rc) >= 3
+        ],
+        key=lambda x: (-x[0], x[1].name),
+    )
+    current_digests = {fp.stem: dig for _, fp, _, _, _, dig in meta}
+    existing_df = (
+        pd.read_csv(out_csv, dtype={c: str for c in ID_STR_COLUMNS})
+        if out_csv.exists() and out_csv.stat().st_size > 0
+        else None
+    )
+    reusable, stale_rows, invalidated_ids = plan_chai1_resume(existing_df, current_digests)
+    if stale_rows:
+        stale_csv = out_csv.with_name(out_csv.stem + "_stale_unlisted.csv")
+        pd.DataFrame(stale_rows).to_csv(stale_csv, index=False)
+        print(f"[WARN] Isolated {len(stale_rows)} out-of-batch Chai-1 row(s) -> {stale_csv}", flush=True)
+    if invalidated_ids:
+        print(
+            f"[INFO] Re-running {len(invalidated_ids)} Chai-1 job(s) whose input/config/version changed: "
+            f"{invalidated_ids[:5]}",
+            flush=True,
+        )
+    rows = list(reusable.values())
+    done = set(reusable.keys())
+    if rows or (existing_df is not None and len(rows) != len(existing_df)):
+        pd.DataFrame(rows).to_csv(out_csv, index=False)
 
     def _batch(fp, sd, ns, seed, nab, nag):
         if sd.exists(): shutil.rmtree(sd)
@@ -226,7 +329,7 @@ def main(argv: list[str] | None = None) -> None:
         del cand; _offload(); return res
 
     t0 = time.time()
-    for tot, fp, vhl, vll, nag in meta:
+    for tot, fp, vhl, vll, nag, digest in meta:
         jid = fp.stem
         if jid in done: continue
         jt0 = time.time()
@@ -245,9 +348,10 @@ def main(argv: list[str] | None = None) -> None:
             mode = f"{h}+{args.samples-h}"
         vram = torch.cuda.max_memory_allocated()/1e9 if torch.cuda.is_available() else 0.0
         ips = [x["ip"] for x in res]; bi = int(np.argmax(ips))
-        pnl, abk = (jid.split("__",1)[0], re.sub(r"^(pos_|neg_|decoy_)", "", jid.split("__",1)[1])) if "__" in jid else ("default", jid)
+        pnl, abk = split_chai1_job_id(jid)
         sb, g85 = _cif_salt_gly(Path(res[bi]["cif"]), not any(k in pnl.upper() for k in ("EBNA1","DECOY_GFP")))
-        rows.append({"job_id": jid, "panel": pnl, "ab_key": abk, "tot_len": tot, "mode": mode, "sec": round(time.time()-jt0,1),
+        rows.append({"job_id": jid, "panel": pnl, "ab_key": abk, "input_digest": digest,
+                     "runner_version": CHAI1_RUNNER_VERSION, "tot_len": tot, "mode": mode, "sec": round(time.time()-jt0,1),
                      "vram_gb": round(vram,2), "c1_iptm_best": round(ips[bi],4),
                      "c1_iptm_top2": round(float(np.mean(sorted(ips, reverse=True)[:min(2,len(ips))])),4),
                      "c1_iptm_mean": round(float(np.mean(ips)),4), "c1_n_ge_060": int(sum(v>=0.60 for v in ips)),

@@ -23,6 +23,8 @@ Summary of defaults:
     * Flags `HIGH_STICKY` when `gfp_mean >= 0.55` or `gfp_frac_ge_060 >= 0.50`.
 """
 import argparse
+import hashlib
+from importlib import resources as importlib_resources
 import json
 import re
 import sys
@@ -31,12 +33,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 try:
+    from . import __version__ as PACKAGE_VERSION
     from .features import compute_antibody_bio, compute_antigen_chain_bio, annotate_cdr_approx
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from __init__ import __version__ as PACKAGE_VERSION
+    except ImportError:
+        PACKAGE_VERSION = "0.2.1"
     from features import compute_antibody_bio, compute_antigen_chain_bio, annotate_cdr_approx
 
 CHAIN_GAP = 3
+DEFAULT_REF_JSON_REL = "data/processed/reference_viral_antigens.json"
+ID_STR_COLUMNS = ("name", "job_id", "panel", "base_panel", "template_mode", "ab_key", "input_name", "input_digest")
 AA_ALLOWED = set("ACDEFGHIKLMNPQRSTVWYX")
 AA3 = {
     "ALA":"A","CYS":"C","ASP":"D","GLU":"E","PHE":"F","GLY":"G","HIS":"H",
@@ -110,11 +119,74 @@ def validate_antibody_dataframe(df: pd.DataFrame, source: str = "input", min_len
     return out
 
 
+def _read_csv_preserve_ids(path: Path) -> pd.DataFrame:
+    """Read a CSV while preserving identifier columns as exact strings (never stripping leading zeros)."""
+    return pd.read_csv(path, dtype={c: str for c in ID_STR_COLUMNS})
+
+
+def sanitize_ab_slug(name: str) -> str:
+    """Convert an antibody identifier into a filesystem-safe slug for Stage-2 filenames."""
+    raw = str(name).strip()
+    if not raw:
+        raise ValueError("Antibody name cannot be empty.")
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)
+    if slug in ("", ".", "..") or slug.startswith("."):
+        raise ValueError(f"Antibody name {raw!r} sanitizes to an unsafe filename slug {slug!r}.")
+    return slug
+
+
+def validate_unique_job_names(names: list[str], source: str = "input") -> dict[str, str]:
+    """Validate that raw names and sanitized Stage-2 slugs are unique (including case-insensitively).
+
+    Returns a mapping `{raw_name: safe_slug}` and raises `ValueError` on any collision BEFORE writing files.
+    """
+    raw_seen: set[str] = set()
+    slug_exact: dict[str, str] = {}
+    slug_ci: dict[str, tuple[str, str]] = {}
+    mapping: dict[str, str] = {}
+    for idx, nm in enumerate(names):
+        raw = str(nm).strip()
+        if not raw:
+            raise ValueError(f"Empty antibody name at row {idx} in {source}.")
+        if raw in raw_seen:
+            raise ValueError(f"Duplicate antibody name {raw!r} in {source}; names must be unique.")
+        raw_seen.add(raw)
+        slug = sanitize_ab_slug(raw)
+        if slug in slug_exact:
+            raise ValueError(
+                f"Sanitized filename collision in {source}: {slug_exact[slug]!r} and {raw!r} both map to {slug!r}. "
+                "Rename one candidate so Stage-2 files and manifests remain 1-to-1."
+            )
+        low = slug.lower()
+        if low in slug_ci:
+            prev_raw, prev_slug = slug_ci[low]
+            raise ValueError(
+                f"Case-insensitive filename collision in {source}: {prev_raw!r} ({prev_slug!r}) and "
+                f"{raw!r} ({slug!r}) collide on case-insensitive filesystems. Rename one candidate."
+            )
+        slug_exact[slug] = raw
+        slug_ci[low] = (raw, slug)
+        mapping[raw] = slug
+    return mapping
+
+
+def _compute_job_digest(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _extract_ab_key(job_id: str) -> tuple[str, str]:
+    """Split `<panel>__<ab_key>` without stripping user-supplied `pos_`/`neg_`/`decoy_` prefixes.
+
+    Only removes the single emitter-added `decoy_` prefix for `DECOY_GFP__decoy_<ab_key>`.
+    """
     if "__" not in job_id:
         return "default", job_id
     panel, tag = job_id.split("__", 1)
-    ab_key = re.sub(r"^(pos_|neg_|decoy_)", "", tag)
+    if panel.upper() == "DECOY_GFP" and tag.startswith("decoy_"):
+        ab_key = tag[len("decoy_"):]
+    else:
+        ab_key = tag
     return panel, ab_key
 
 
@@ -284,23 +356,47 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
 
 def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
                         sticky_mean_thr: float = 0.55, sticky_frac_thr: float = 0.50,
-                        nuclear_keywords: tuple[str, ...] = ("EBNA1", "DECOY_GFP")):
+                        nuclear_keywords: tuple[str, ...] = ("EBNA1", "DECOY_GFP"),
+                        manifest_csv: Path | None = None):
     from scipy.stats import rankdata
 
     roots = list(out_dir.glob("boltz_results_*/predictions"))
     pred_root = roots[0] if roots else (out_dir / "predictions")
     if not pred_root.exists():
         raise FileNotFoundError(f"Could not find predictions dir under {out_dir}")
+    mf_by_jid: dict[str, dict] | None = None
+    mf_ab_keys: set[str] | None = None
+    if manifest_csv is not None:
+        mf_df = _read_csv_preserve_ids(Path(manifest_csv))
+        if not {"job_id", "panel", "ab_key"}.issubset(mf_df.columns):
+            raise ValueError(f"manifest_csv {manifest_csv} must contain 'job_id', 'panel', and 'ab_key' columns.")
+        _check_unique_keys(mf_df, ["job_id"], "manifest_csv")
+        mf_by_jid = {str(r["job_id"]): r for r in mf_df.to_dict("records")}
+        mf_ab_keys = {str(x) for x in mf_df["ab_key"]}
     rows = []
+    out_of_manifest_rows = []
     for jdir in sorted(pred_root.iterdir()):
         if not jdir.is_dir():
             continue
         jid = jdir.name
         panel, ab_key = _extract_ab_key(jid)
         base_panel, tpl_mode = _split_template_panel(panel)
+        input_name = ""
+        is_out_of_manifest = False
+        if mf_by_jid is not None:
+            if jid in mf_by_jid:
+                mrec = mf_by_jid[jid]
+                panel = str(mrec["panel"])
+                ab_key = str(mrec["ab_key"])
+                base_panel, tpl_mode = _split_template_panel(panel)
+                input_name = str(mrec.get("input_name", ""))
+            elif panel.upper() == "DECOY_GFP" and mf_ab_keys is not None and ab_key in mf_ab_keys:
+                pass
+            else:
+                is_out_of_manifest = True
         confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
         if not confs:
-            rows.append({
+            rec = {
                 "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
                 "ab_key": ab_key, "parse_status": "FAILED", "parse_error": "missing_confidence_json",
                 "iptm_agg_mode": "max_over_ab_ag_protein_pairs", "best_model": "",
@@ -314,7 +410,10 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
                 "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
                 "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
                 "pose_jaccard": np.nan,
-            })
+            }
+            if input_name:
+                rec["input_name"] = input_name
+            (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
             continue
         is_nuclear = any(kw.upper() in panel.upper() for kw in nuclear_keywords)
         best_max, best_s = -1.0, None
@@ -392,7 +491,7 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         n_valid = len(s_max)
         if n_valid == 0:
             parse_status = "FAILED"
-            rows.append({
+            rec = {
                 "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
                 "ab_key": ab_key, "parse_status": parse_status,
                 "parse_error": "; ".join(model_errors) if model_errors else "no_valid_models",
@@ -408,7 +507,10 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
                 "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
                 "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
                 "pose_jaccard": np.nan,
-            })
+            }
+            if input_name:
+                rec["input_name"] = input_name
+            (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
             continue
 
         parse_status = "OK" if (n_valid == len(confs) and not model_errors) else "PARTIAL"
@@ -420,7 +522,7 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
                 u = len(s_ep[i] | s_ep[j])
                 jacs.append(len(s_ep[i] & s_ep[j]) / u if u else 0.0)
         n_ge60 = int(sum(v >= 0.60 for v in s_max))
-        rows.append({
+        rec = {
             "job_id": jid,
             "panel": panel,
             "base_panel": base_panel,
@@ -454,7 +556,15 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
             "gly_hit_85A_best": int(g85_best) if not np.isnan(g85_best) else np.nan,
             "gly_hit_85A_mean": round(float(np.nanmean(s_g85)), 2) if any(not np.isnan(v) for v in s_g85) else np.nan,
             "pose_jaccard": round(float(np.mean(jacs)), 3) if jacs else np.nan,
-        })
+        }
+        if input_name:
+            rec["input_name"] = input_name
+        (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
+    if out_of_manifest_rows:
+        unlisted_csv = out_csv.with_name(out_csv.stem + "_out_of_manifest.csv")
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(out_of_manifest_rows).to_csv(unlisted_csv, index=False)
+        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest Boltz-2 job(s) -> {unlisted_csv}")
     df = pd.DataFrame(rows)
     if len(df) == 0:
         raise RuntimeError(f"No job directories found under {pred_root}")
@@ -641,11 +751,54 @@ def _panel_rank_exact(df: pd.DataFrame, col: str, sign: float = 1.0) -> np.ndarr
     return out
 
 
+def _packaged_resource_path(*parts: str) -> Path | None:
+    """Return a filesystem Path to bundled package resources if present."""
+    try:
+        ref = importlib_resources.files("abagscreen").joinpath("resources", *parts)
+        p = Path(str(ref))
+        if p.exists():
+            return p
+    except Exception:
+        pass
+    local = Path(__file__).resolve().parent / "resources" / Path(*parts)
+    return local if local.exists() else None
+
+
+def resolve_ref_json(ref_json: str | Path) -> Path:
+    """Resolve reference antigen JSON from explicit path, repo CWD, or bundled package resources."""
+    raw = str(ref_json)
+    if raw != "auto":
+        p = Path(raw)
+        if p.exists():
+            return p
+        if raw != DEFAULT_REF_JSON_REL:
+            raise FileNotFoundError(
+                f"Reference antigen JSON not found at {p}. Pass --ref_json auto or a valid file path."
+            )
+    for cand in (Path(DEFAULT_REF_JSON_REL), Path(__file__).resolve().parents[2] / DEFAULT_REF_JSON_REL):
+        if cand.exists():
+            return cand
+    pkg = _packaged_resource_path("reference_viral_antigens.json")
+    if pkg is not None:
+        return pkg
+    raise FileNotFoundError(
+        "Could not locate reference_viral_antigens.json in CWD, repository root, or packaged resources."
+    )
+
+
 def _resolve_template_dir(template_dir: str) -> Path:
     if template_dir != "auto":
-        return Path(template_dir)
-    for cand in (Path("templates"), Path("boltz_c2/templates")):
-        if cand.exists():
+        p = Path(template_dir)
+        if not p.exists():
+            raise FileNotFoundError(f"Template directory not found: {p}")
+        return p
+    for cand in (
+        Path("templates"),
+        Path("boltz_c2/templates"),
+        Path(__file__).resolve().parents[2] / "templates",
+        _packaged_resource_path("templates"),
+    ):
+        if cand is not None and cand.exists():
             return cand
     return Path("templates")
 
@@ -679,7 +832,8 @@ def load_custom_dual_checkpoints(
 ):
     """Load and strictly validate custom few-shot CDRDualEncoderV3 `.pt` checkpoints.
 
-    Never falls back to default pretrained weights if missing or incompatible.
+    Security note: uses `torch.load(..., weights_only=False)` for checkpoint metadata dicts; load
+    only from trusted, integrity-verified sources. Never falls back to default weights if incompatible.
     """
     cdir = Path(custom_dir)
     if not cdir.exists() or not cdir.is_dir():
@@ -721,7 +875,11 @@ def load_custom_dual_checkpoints(
 
 
 def load_custom_probe_pkl(probe_path: Path, expected_d_ab: int = 9216) -> dict:
-    """Load and strictly validate a few-shot L2 linear probe `.pkl` bundle."""
+    """Load and strictly validate a few-shot L2 linear probe `.pkl` bundle.
+
+    Security note: `pickle.load` can execute arbitrary code on untrusted files; load only trusted,
+    integrity-verified probe files. Schema checks below validate structure, not provenance.
+    """
     import pickle
 
     pp = Path(probe_path)
@@ -770,18 +928,19 @@ def fuse_dual_model_scores(
     """Outer-join dual-model 50/50 rank fusion of Boltz-2.2.1 and Chai-1 v2 scores.
 
     Preserves all candidates (including single-model and failed rows), checks key uniqueness,
-    aligns `--dual_template_mode` (`_notpl`/`_tpl`) Boltz-2 runs against untemplated Chai-1 runs,
-    computes strict dual-fusion columns ONLY on `BOTH_OK` rows, and records explicit single-model
-    fallback scores separately in `fallback_rank_score` / `score_source`.
+    performs per-row mapping so mixed normal panels and `--dual_template_mode` (`_notpl`/`_tpl`)
+    panels align cleanly against untemplated Chai-1 runs in the same batch, preserves a single
+    `job_id` column, separates out-of-manifest rows when `manifest_csv` is given, computes strict
+    dual-fusion columns ONLY on `BOTH_OK` rows, and records single-model fallback ranks separately.
     """
-    b2, c1 = pd.read_csv(boltz_csv), pd.read_csv(chai1_csv)
+    b2, c1 = _read_csv_preserve_ids(Path(boltz_csv)), _read_csv_preserve_ids(Path(chai1_csv))
     b2_best = "ab_ag_iptm_best" if "ab_ag_iptm_best" in b2.columns else "iptm_best"
     b2_mean = "ab_ag_iptm_mean" if "ab_ag_iptm_mean" in b2.columns else "iptm_mean"
     b2_pae = "min_sym_pae_best" if "min_sym_pae_best" in b2.columns else ("min_pae_best" if "min_pae_best" in b2.columns else None)
     if b2_best not in b2.columns or "c1_iptm_best" not in c1.columns:
         raise ValueError("Need Boltz-2 `ab_ag_iptm_best`/`iptm_best` and Chai-1 `c1_iptm_best`.")
 
-    # Normalize panel / ab_key / base_panel columns cleanly
+    # Normalize panel / ab_key / base_panel / template_mode / job_id columns cleanly
     for df_, lbl in ((b2, "boltz_csv"), (c1, "chai1_csv")):
         if not {"panel", "ab_key"}.issubset(df_.columns):
             if "job_id" in df_.columns:
@@ -793,66 +952,107 @@ def fuse_dual_model_scores(
         df_["panel"] = df_["panel"].astype(str)
         df_["ab_key"] = df_["ab_key"].astype(str)
         bp_tm = df_["panel"].map(_split_template_panel)
-        if "base_panel" not in df_.columns:
-            df_["base_panel"] = [bp for bp, _ in bp_tm]
-        if "template_mode" not in df_.columns:
-            df_["template_mode"] = [tm for _, tm in bp_tm]
+        df_["base_panel"] = [bp for bp, _ in bp_tm]
+        df_["template_mode"] = [tm for _, tm in bp_tm]
+        if "job_id" not in df_.columns:
+            df_["job_id"] = df_["panel"] + "__" + df_["ab_key"]
+        else:
+            df_["job_id"] = df_["job_id"].fillna(df_["panel"] + "__" + df_["ab_key"]).astype(str)
 
     _check_unique_keys(b2, ["panel", "ab_key"], "boltz_csv")
     _check_unique_keys(c1, ["panel", "ab_key"], "chai1_csv")
 
     c1_val_cols = [c for c in c1.columns if c.startswith("c1_")]
-
-    # Detect dual-template mode: Boltz-2 has `_notpl`/`_tpl` suffixes while Chai-1 uses base target panel
-    b2_panels = set(b2["panel"])
-    c1_panels = set(c1["panel"])
-    b2_has_tpl_suffix = any(tm in ("notpl", "tpl") for tm in b2["template_mode"])
-    c1_matches_base = bool(set(b2["base_panel"]) & c1_panels) and not bool(b2_panels & c1_panels)
-    use_base_panel_join = b2_has_tpl_suffix and c1_matches_base
+    out_of_manifest_rows: list[dict] = []
 
     if manifest_csv is not None:
-        mf = pd.read_csv(manifest_csv)
+        mf = _read_csv_preserve_ids(Path(manifest_csv))
         if not {"panel", "ab_key"}.issubset(mf.columns):
             raise ValueError(f"manifest_csv {manifest_csv} must contain 'panel' and 'ab_key' columns.")
         mf["panel"] = mf["panel"].astype(str)
         mf["ab_key"] = mf["ab_key"].astype(str)
         _check_unique_keys(mf, ["panel", "ab_key"], "manifest_csv")
         bp_tm = mf["panel"].map(_split_template_panel)
-        if "base_panel" not in mf.columns:
-            mf["base_panel"] = [bp for bp, _ in bp_tm]
-        if "template_mode" not in mf.columns:
-            mf["template_mode"] = [tm for _, tm in bp_tm]
-        b2_drop = [c for c in ("base_panel", "template_mode") if c in b2.columns and c in mf.columns]
-        m = mf.merge(b2.drop(columns=b2_drop), on=["panel", "ab_key"], how="outer")
-        if not use_base_panel_join and any(tm in ("notpl", "tpl") for tm in m["template_mode"].dropna()):
-            if bool(set(m["base_panel"].dropna()) & c1_panels) and not bool(set(m["panel"].dropna()) & c1_panels):
-                use_base_panel_join = True
+        mf["base_panel"] = [bp for bp, _ in bp_tm]
+        mf["template_mode"] = [tm for _, tm in bp_tm]
+        if "job_id" not in mf.columns:
+            mf["job_id"] = mf["panel"] + "__" + mf["ab_key"]
+        else:
+            mf["job_id"] = mf["job_id"].fillna(mf["panel"] + "__" + mf["ab_key"]).astype(str)
+
+        mf_keys = set(zip(mf["panel"], mf["ab_key"]))
+        b2_in_mask = [k in mf_keys for k in zip(b2["panel"], b2["ab_key"])]
+        b2_extra = b2.loc[[not x for x in b2_in_mask]]
+        for rec in b2_extra.to_dict("records"):
+            rec["out_of_manifest_source"] = "boltz2"
+            out_of_manifest_rows.append(rec)
+        b2_in = b2.loc[b2_in_mask].copy()
+
+        b2_drop = [c for c in ("job_id", "base_panel", "template_mode", "input_name") if c in b2_in.columns and c in mf.columns]
+        m = mf.merge(b2_in.drop(columns=b2_drop), on=["panel", "ab_key"], how="left")
     else:
         m = b2.copy()
 
-    # Fill base_panel/template_mode for any outer rows
-    bp_tm_m = m["panel"].astype(str).map(_split_template_panel)
-    m["base_panel"] = [bp for bp, _ in bp_tm_m]
-    m["template_mode"] = [tm for _, tm in bp_tm_m]
+    # Build per-row Chai-1 lookup indexes: exact (panel, ab_key) first, then default-mode (base_panel, ab_key)
+    c1_exact: dict[tuple[str, str], int] = {
+        (str(p), str(a)): idx for idx, (p, a) in enumerate(zip(c1["panel"], c1["ab_key"]))
+    }
+    c1_default = c1[c1["template_mode"] == "default"]
+    if len(c1_default) > 0:
+        _check_unique_keys(c1_default, ["base_panel", "ab_key"], "chai1_csv (default base_panel)")
+    c1_base: dict[tuple[str, str], int] = {
+        (str(bp), str(a)): int(idx)
+        for idx, bp, a in zip(c1_default.index, c1_default["base_panel"], c1_default["ab_key"])
+    }
 
-    if use_base_panel_join:
-        _check_unique_keys(c1, ["base_panel", "ab_key"], "chai1_csv (base_panel)")
-        c1_sub = c1[["base_panel", "ab_key"] + c1_val_cols].copy()
-        m = m.merge(c1_sub, on=["base_panel", "ab_key"], how="outer")
-        # For C1_ONLY rows absent from Boltz-2/manifest, restore panel from base_panel
-        missing_p = m["panel"].isna()
-        m.loc[missing_p, "panel"] = m.loc[missing_p, "base_panel"]
-        m.loc[missing_p, "template_mode"] = "default"
-    else:
-        c1_sub = c1[["panel", "ab_key"] + c1_val_cols].copy()
-        m = m.merge(c1_sub, on=["panel", "ab_key"], how="outer")
-        bp_tm_m = m["panel"].astype(str).map(_split_template_panel)
-        m["base_panel"] = [bp for bp, _ in bp_tm_m]
-        m["template_mode"] = [tm for _, tm in bp_tm_m]
+    matched_c1_indices: set[int] = set()
+    c1_match_idx: list[int | None] = []
+    for p, bp, tm, a in zip(m["panel"], m["base_panel"], m["template_mode"], m["ab_key"]):
+        hit = c1_exact.get((str(p), str(a)))
+        if hit is None and str(tm) in ("notpl", "tpl"):
+            hit = c1_base.get((str(bp), str(a)))
+        if hit is not None:
+            matched_c1_indices.add(hit)
+        c1_match_idx.append(hit)
+
+    for col in c1_val_cols:
+        m[col] = [c1.iloc[i][col] if i is not None else np.nan for i in c1_match_idx]
+
+    # Handle Chai-1 rows not matched to any left row
+    unmatched_c1 = c1.loc[[i for i in range(len(c1)) if i not in matched_c1_indices]]
+    if len(unmatched_c1) > 0:
+        if manifest_csv is not None:
+            for rec in unmatched_c1.to_dict("records"):
+                rec["out_of_manifest_source"] = "chai1"
+                out_of_manifest_rows.append(rec)
+        else:
+            extra_rows = []
+            for rec in unmatched_c1.to_dict("records"):
+                row_d = {
+                    "job_id": str(rec["job_id"]),
+                    "panel": str(rec["panel"]),
+                    "base_panel": str(rec["base_panel"]),
+                    "template_mode": str(rec["template_mode"]),
+                    "ab_key": str(rec["ab_key"]),
+                }
+                for col in c1_val_cols:
+                    row_d[col] = rec[col]
+                extra_rows.append(row_d)
+            m = pd.concat([m, pd.DataFrame(extra_rows)], ignore_index=True)
+
+    if out_of_manifest_rows:
+        oom_csv = out_csv.with_name(out_csv.stem + "_out_of_manifest.csv")
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(out_of_manifest_rows).to_csv(oom_csv, index=False)
+        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest fusion row(s) -> {oom_csv}")
 
     m = m.reset_index(drop=True)
     if len(m) == 0:
         raise RuntimeError(f"No rows found after merging {boltz_csv} and {chai1_csv}.")
+    if "job_id" not in m.columns:
+        m["job_id"] = m["panel"].astype(str) + "__" + m["ab_key"].astype(str)
+    else:
+        m["job_id"] = m["job_id"].fillna(m["panel"].astype(str) + "__" + m["ab_key"].astype(str)).astype(str)
 
     b2_ok = m[b2_best].notna()
     c1_ok = m["c1_iptm_best"].notna()
@@ -956,7 +1156,8 @@ def fuse_dual_model_scores(
 def main():
     ap = argparse.ArgumentParser(description="AbAgScreen two-stage antibody-antigen screening CLI")
     ap.add_argument("--list_targets", action="store_true", help="List built-in reference antigen keys and exit")
-    ap.add_argument("--ref_json", default="data/processed/reference_viral_antigens.json")
+    ap.add_argument("--ref_json", default="auto",
+                    help="Reference antigen JSON path (default: auto -> CWD data/processed/ or packaged resource)")
     ap.add_argument("--checkpoint_dir", default="checkpoints")
     ap.add_argument("--input", default=None, help="CSV with columns: name (optional), vh, vl")
     ap.add_argument("--targets", nargs="*", default=["EBV_gB", "EBV_gH_gL_gp42", "EBV_EBNA1_DBD", "CHIKV_E2_AB_trimer"])
@@ -986,6 +1187,8 @@ def main():
                     help="Attach covalent NAG (Asn ND2 -> NAG C1) at N-X-S/T sequons (recommended for epitope mapping on hyper-glycosylated antigens, not binary ranking)")
     ap.add_argument("--emit_decoy_gfp", action="store_true",
                     help="Emit DECOY_GFP (1EMA, 221 aa) YAML per unique candidate Ab for multi-sample stickiness flag")
+    ap.add_argument("--clean_emit_dir", action="store_true",
+                    help="Remove existing .yaml/.fasta files in emit dirs before writing the new batch")
     ap.add_argument("--parse_boltz_dir", default=None,
                     help="Parse Boltz-2 output directory into strict Ab<->Ag ipTM + pAE + contact CSV")
     ap.add_argument("--fuse_boltz_csv", default=None, help="Boltz-2 parsed CSV for dual-model 50/50 rank fusion")
@@ -1004,7 +1207,7 @@ def main():
     args = ap.parse_args()
 
     if args.list_targets:
-        list_reference_targets(Path(args.ref_json))
+        list_reference_targets(resolve_ref_json(args.ref_json))
         return
     if args.fuse_boltz_csv or args.fuse_chai1_csv:
         if not (args.fuse_boltz_csv and args.fuse_chai1_csv):
@@ -1019,6 +1222,7 @@ def main():
         parse_boltz_outputs(
             Path(args.parse_boltz_dir), Path(args.out), sort_by=args.sort_by,
             sticky_mean_thr=args.sticky_mean_thr, sticky_frac_thr=args.sticky_frac_thr,
+            manifest_csv=Path(args.manifest_csv) if args.manifest_csv else None,
         )
         return
     if not args.input:
@@ -1026,11 +1230,12 @@ def main():
     if args.use_prod and args.custom_dual_dir:
         raise ValueError("Specify either --use_prod or --custom_dual_dir, not both.")
 
-    df = validate_antibody_dataframe(pd.read_csv(args.input), source=str(args.input))
-    ref_d = json.loads(Path(args.ref_json).read_text(encoding="utf-8"))
+    df = validate_antibody_dataframe(_read_csv_preserve_ids(Path(args.input)), source=str(args.input))
+    name_to_slug = validate_unique_job_names(df["name"].tolist(), source=str(args.input))
     if args.custom_ag:
         tmap = {"custom_ag": "|".join(clean_seq(c) for c in args.custom_ag.split("|") if str(c).strip())}
     else:
+        ref_d = json.loads(resolve_ref_json(args.ref_json).read_text(encoding="utf-8"))
         missing_t = [k for k in args.targets if k not in ref_d]
         if missing_t:
             raise KeyError(f"Unknown target key(s): {missing_t}. Run --list_targets to see built-in keys.")
@@ -1204,8 +1409,13 @@ def main():
 
     manifest_rows = []
     if args.emit_boltz_dir:
+        # Validate all slugs before creating or modifying any output files
+        validate_unique_job_names(out_df["name"].tolist(), source=str(args.input))
         bd = Path(args.emit_boltz_dir)
         bd.mkdir(parents=True, exist_ok=True)
+        if args.clean_emit_dir:
+            for old_y in bd.glob("*.yaml"):
+                old_y.unlink()
         tdir = _resolve_template_dir(args.template_dir)
         n_em, emitted_abs = 0, {}
         for tk, astr in tmap.items():
@@ -1222,15 +1432,33 @@ def main():
                         tpl_cif, tpl_ids = str(cand.resolve()), cids
             top = _select_top(tk)
             for r in top.itertuples():
-                safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(r.name))
+                raw_name = str(r.name)
+                safe = name_to_slug[raw_name]
                 if args.dual_template_mode and tpl_cif:
                     write_boltz_yaml(bd / f"{tk}_notpl__{safe}.yaml", r.vh, r.vl, astr, add_nglycans=args.add_nglycans)
                     write_boltz_yaml(
                         bd / f"{tk}_tpl__{safe}.yaml", r.vh, r.vl, astr,
                         tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids, tpl_force=True, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
                     )
-                    manifest_rows.append({"job_id": f"{tk}_notpl__{safe}", "panel": f"{tk}_notpl", "base_panel": tk, "template_mode": "notpl", "ab_key": safe, "input_name": r.name})
-                    manifest_rows.append({"job_id": f"{tk}_tpl__{safe}", "panel": f"{tk}_tpl", "base_panel": tk, "template_mode": "tpl", "ab_key": safe, "input_name": r.name})
+                    d_notpl = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": f"{tk}_notpl", "vh": r.vh, "vl": r.vl,
+                        "ag": astr, "tpl": None, "add_nglycans": bool(args.add_nglycans),
+                    })
+                    d_tpl = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": f"{tk}_tpl", "vh": r.vh, "vl": r.vl,
+                        "ag": astr, "tpl": Path(tpl_cif).name, "tpl_force": True,
+                        "tpl_threshold": float(args.template_threshold), "add_nglycans": bool(args.add_nglycans),
+                    })
+                    manifest_rows.append({
+                        "job_id": f"{tk}_notpl__{safe}", "panel": f"{tk}_notpl", "base_panel": tk,
+                        "template_mode": "notpl", "ab_key": safe, "input_name": raw_name,
+                        "input_digest": d_notpl, "abagscreen_version": PACKAGE_VERSION,
+                    })
+                    manifest_rows.append({
+                        "job_id": f"{tk}_tpl__{safe}", "panel": f"{tk}_tpl", "base_panel": tk,
+                        "template_mode": "tpl", "ab_key": safe, "input_name": raw_name,
+                        "input_digest": d_tpl, "abagscreen_version": PACKAGE_VERSION,
+                    })
                     n_em += 2
                 else:
                     write_boltz_yaml(
@@ -1238,7 +1466,16 @@ def main():
                         tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids,
                         tpl_force=args.template_force, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
                     )
-                    manifest_rows.append({"job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk, "template_mode": "default", "ab_key": safe, "input_name": r.name})
+                    d_def = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": tk, "vh": r.vh, "vl": r.vl, "ag": astr,
+                        "tpl": Path(tpl_cif).name if tpl_cif else None, "tpl_force": bool(args.template_force),
+                        "tpl_threshold": float(args.template_threshold), "add_nglycans": bool(args.add_nglycans),
+                    })
+                    manifest_rows.append({
+                        "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
+                        "template_mode": "default", "ab_key": safe, "input_name": raw_name,
+                        "input_digest": d_def, "abagscreen_version": PACKAGE_VERSION,
+                    })
                     n_em += 1
                 emitted_abs[safe] = (r.vh, r.vl)
         n_dec = 0
@@ -1256,23 +1493,40 @@ def main():
                     )
                     n_dec += 1
         if manifest_rows:
+            mf_df = pd.DataFrame(manifest_rows)
+            _check_unique_keys(mf_df, ["panel", "ab_key"], "emitted stage2_manifest")
+            _check_unique_keys(mf_df, ["job_id"], "emitted stage2_manifest")
             mf_out = bd.parent / "stage2_manifest.csv"
-            pd.DataFrame(manifest_rows).drop_duplicates(["panel", "ab_key"]).to_csv(mf_out, index=False)
+            mf_df.to_csv(mf_out, index=False)
         tmode = "DUAL(notpl+force)" if args.dual_template_mode else ("OFF" if args.no_templates else ("FORCE" if args.template_force else "SOFT"))
         print(f"Emitted {n_em} target + {n_dec} GFP decoy Boltz-2 YAMLs -> {bd}/ (templates={tmode})")
     if args.emit_chai1_dir:
+        validate_unique_job_names(out_df["name"].tolist(), source=str(args.input))
         cd = Path(args.emit_chai1_dir)
         cd.mkdir(parents=True, exist_ok=True)
+        if args.clean_emit_dir:
+            for old_f in cd.glob("*.fasta"):
+                old_f.unlink()
         n_c1, c1_manifest = 0, []
         for tk, astr in tmap.items():
             for r in _select_top(tk).itertuples():
-                safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(r.name))
+                raw_name = str(r.name)
+                safe = name_to_slug[raw_name]
                 write_chai1_fasta(cd / f"{tk}__{safe}.fasta", r.vh, r.vl, astr)
-                c1_manifest.append({"job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk, "template_mode": "default", "ab_key": safe, "input_name": r.name})
+                d_c1 = _compute_job_digest({
+                    "version": PACKAGE_VERSION, "panel": tk, "vh": r.vh, "vl": r.vl, "ag": astr,
+                })
+                c1_manifest.append({
+                    "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
+                    "template_mode": "default", "ab_key": safe, "input_name": raw_name,
+                    "input_digest": d_c1, "abagscreen_version": PACKAGE_VERSION,
+                })
                 n_c1 += 1
         if c1_manifest and not manifest_rows:
+            c1_mf = pd.DataFrame(c1_manifest)
+            _check_unique_keys(c1_mf, ["panel", "ab_key"], "emitted chai1 stage2_manifest")
             mf_out = cd.parent / "stage2_manifest.csv"
-            pd.DataFrame(c1_manifest).drop_duplicates(["panel", "ab_key"]).to_csv(mf_out, index=False)
+            c1_mf.to_csv(mf_out, index=False)
         print(f"Emitted {n_c1} Chai-1 FASTAs -> {cd}/")
 
 

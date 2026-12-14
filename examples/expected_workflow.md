@@ -21,7 +21,7 @@
    - For a **custom antigen**, replace `--targets ...` with `--custom_ag "CHAIN1_SEQ|CHAIN2_SEQ"` (optionally `--template_cif path/to/apo.cif`).
    - To use experimental few-shot models exported by `src/finetune_fewshot.py`, pass `--custom_dual_dir path/to/custom_ckpts` or `--custom_probe_pkl path/to/target_l2_probe.pkl`.
 
-3. **Run Boltz-2.2.1** (24 GB VRAM settings):
+3. **Run Boltz-2.2.1** (24 GB VRAM settings; `--use_msa_server` sends query sequences to Boltz-2's remote ColabFold MSA endpoint — omit for offline/local-MSA runs):
    ```bash
    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
    boltz predict runs/demo/boltz_yamls --out_dir runs/demo/boltz_out \
@@ -30,9 +30,12 @@
      --max_parallel_samples 1 --num_subsampled_msa 256 --seed 42
    ```
 
-4. **Parse Boltz-2 outputs** (CPU; strict cross-interface protein-only metrics with `parse_status`):
+4. **Parse Boltz-2 outputs** (CPU; strict cross-interface protein-only metrics with `parse_status` and manifest alignment):
    ```bash
-   python src/predict_v3.py --parse_boltz_dir runs/demo/boltz_out --out runs/demo/boltz2_scores.csv
+   python src/predict_v3.py \
+     --parse_boltz_dir runs/demo/boltz_out \
+     --manifest_csv runs/demo/stage2_manifest.csv \
+     --out runs/demo/boltz2_scores.csv
    ```
 
 5. **(Optional) Run Chai-1 v2 reusing Boltz-2 MSAs and outer-join fuse 50/50 ranks**:
@@ -49,4 +52,4 @@
      --out runs/demo/dual_model_fused.csv
    ```
 
-Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1` (add `--skip_stage1` for known binders).
+Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1 --use_msa_server` (add `--skip_stage1` for known binders; omit `--use_msa_server` if you do not want query sequences sent externally).

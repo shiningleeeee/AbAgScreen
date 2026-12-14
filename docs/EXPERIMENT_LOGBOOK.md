@@ -176,22 +176,26 @@ $PY src/predict_v3.py --parse_boltz_dir boltz_top20_out --out results/stage2_ran
 All historical tables above (`results/tables/boltz2_grand52.csv`, `chai1_grand52_results.csv`, `grand52_boltz2_chai1_merged.csv`, `grand52_epitope_head_to_head.csv`) are preserved unmodified. Re-auditing from raw tables via `experiments/27_cluster_bootstrap_audit.py` (`results/tables/grand52_cluster_bootstrap_audit.json`) documents the following corrections and statistical updates:
 
 1. **Antibody-cluster paired bootstrap (`cluster = ab_key`, `10,000` replicates, `seed = 42`)**:
-   - Because each antibody in `GRAND_52` contributes paired positive/negative rows across viral panels, row-level bootstrap in `25b_dual_model_bootstrap.py` ignores within-antibody dependence.
+   - All 7 panels in `GRAND_52` are individually positive/negative balanced (`26` pos / `26` neg total), while the `26` unique `ab_key` clusters contain `1–4` rows each: **`7` with `1 pos / 0 neg`, `14` with `1 pos / 1 neg` (all in `NEW_28`), `3` with `1 pos / 2 neg`, and `2` with `1 pos / 3 neg`** (`C1_24`: `7 / 0 / 3 / 2`; `NEW_28`: `0 / 14 / 0 / 0`). Because antibodies repeat across rows/panels, row-level bootstrap in `25b_dual_model_bootstrap.py` ignores within-antibody dependence.
    - Resampling unique `ab_key` clusters (`12` in `C1_24`, `14` in `NEW_28`, `26` in `GRAND_52`, `24` in `GRAND_POST_45`, `14` in `NEW_POST_23`; single-class draws dropped and counted, `16/10,000` in `C1_24`, `0` elsewhere):
      - `C1_24`: `dual_prank = 0.6701` (`cluster 95% CI [0.469, 0.844]`, `Δ = +0.1146 [-0.164, +0.402]`, `p_cluster = 0.3904` vs `p_row = 0.2992`).
      - `NEW_28`: `dual_prank = 0.6990` (`cluster 95% CI [0.490, 0.916]`, `Δ = -0.0459 [-0.306, +0.219]`, `p_cluster = 0.7398` vs `p_row = 0.6764`).
      - `GRAND_52`: `dual_prank = 0.6820` (`cluster 95% CI [0.551, 0.811]`, `Δ = +0.0311 [-0.140, +0.202]`, `p_cluster = 0.6954` vs `p_row = 0.6816`).
-     - `GRAND_POST_45`: `dual_prank = 0.7206` (`cluster 95% CI [0.582, 0.861]`, `Δ = +0.0364 [-0.121, +0.205]`, `p_cluster = 0.6328` vs `p_row = 0.5770`).
-     - `NEW_POST_23`: `dual_prank = 0.7738` (`cluster 95% CI [0.559, 1.000]`, `Δ = +0.0278 [-0.237, +0.318]`, `p_cluster = 0.9086` vs `p_row = 0.8490`).
+     - `GRAND_POST_45`: fixed full-panel rank `dual_prank = 0.7206` (`cluster 95% CI [0.582, 0.861]`, `Δ = +0.0364 [-0.121, +0.205]`, `p_cluster = 0.6328` vs `p_row = 0.5770`); subset-recomputed within-panel rank `0.7136` (`cluster 95% CI [0.572, 0.858]`, `Δ = +0.0294`, `p_cluster = 0.6798`).
+     - `NEW_POST_23`: `dual_prank = 0.7738` (`cluster 95% CI [0.559, 1.000]`, `Δ = +0.0278 [-0.237, +0.318]`, `p_cluster = 0.9086` vs `p_row = 0.8490`; subset-recomputed `0.7738`).
    - **Leave-one-panel-out sensitivity (`GRAND_52`)**: dropping each of the 7 panels yields `Boltz-2 = 0.6213–0.6805` and `dual_prank = 0.6314–0.7306` (`Δ = -0.0038` to `+0.0646`).
-2. **Correction & Top-1 vs Oracle-4 epitope reporting (`grand52_epitope_head_to_head.csv`)**:
-   - The post-cutoff (`2024–2026`) subset in `grand52_epitope_head_to_head.csv` contains **12** distinct antibody–antigen PDB complex rows (previous logbook text in §6 miscounted 11).
+2. **Correction & Top-1 vs Oracle-4 epitope reporting (`grand52_epitope_head_to_head.csv` & re-rendered `fig12`)**:
+   - The post-cutoff (`2024–2026`) subset in `grand52_epitope_head_to_head.csv` contains **12** distinct antibody–antigen PDB complex rows (previous logbook text in §6 miscounted 11; `fig12_boltz2_vs_chai1_ensemble.svg` has been regenerated directly from `grand52_cluster_bootstrap_audit.json` in `v0.2.1`).
    - Protein-only `<5 Å` epitope recovery across all 19 PDB positives (12 post-cutoff):
      - **Top-1 (`F1 ≥ 0.40`)**: `Boltz-2` `3/19` (`2/12`), `Chai-1` `4/19` (`3/12`), Top-1 union `6/19 (31.6%)` (`4/12 = 33.3%`).
      - **Top-1 (`F1 ≥ 0.30`)**: `Boltz-2` `4/19` (`3/12`), `Chai-1` `8/19` (`5/12`), Top-1 union `10/19 (52.6%)` (`6/12 = 50.0%`).
      - **Oracle-4 (`F1 ≥ 0.40`)**: `Boltz-2` `6/19` (`5/12`), `Chai-1` `8/19` (`5/12`), dual union `12/19 (63.2%)` (`8/12 = 66.7%`).
-3. **v0.2.0 reliability fixes**:
+3. **Stage-1 default release hybrid verification (`v0.2.1`, `results/tables/v3_default_hybrid_audit.json`)**:
+   - In historical `v3_results.json`, `v3_hybrid_ensemble` (`TestC3 = 0.6035`) blended `v3_msmc_fam_full` with `v3_dual_paired_igb_cdr` (`val_bal = 0.6100`), whereas the released default checkpoints in `checkpoints/SHA256SUMS.txt` ship `v3_dual_cdr_exp_seed*.pt` (`val_bal = 0.6099`).
+   - Verified exact evaluation of the actual released default pair (`0.45 * v3_msmc_fam_full_seed*.pt + 0.55 * v3_dual_cdr_exp_seed*.pt`, all 8 SHA-256 hashes matched): `ValC3 = 0.6148`, **`TestC3 = 0.6075`**, `NoPept = 0.6085`, **`SAbC3 = 0.6596`**, `AbSci` (`azgp1-a [n=95, max_id=0.397] = 0.4769`, `chi3l2 [n=187, MMseqs2 no_hit] = 0.8698`, `il36ra [n=187, seen=1.0] = 0.8439`, mean `0.7302`), `AbBD` (`1n8z = 0.6806`, `4fqi = 0.6317`, mean `0.6562`).
+4. **v0.2.0 / v0.2.1 reliability & privacy fixes**:
    - Strict Boltz-2 parsing with no silent fallback to global `iptm` and no silent exception swallowing (`parse_status`, `parse_error`, `global_iptm_best`).
-   - Outer-join dual fusion preserving `BOTH_OK`, `B2_ONLY`, `C1_ONLY`, `BOTH_FAILED`, key uniqueness checks, and `--dual_template_mode` alignment (`stage2_manifest.csv`).
-   - Few-shot CLI renamed `fit_head_only_l2sp` (explicit `ab_net.6 + scale + bias` only, verified frozen invariance), real `--val_csv` + `--max_forgetting` guard (never using `TestC3`), and explicit `--custom_dual_dir` / `--custom_probe_pkl` loading in `predict_v3.py`.
-   - Added `--skip_stage1` for conditional epitope mapping on confirmed binders, strict `NaN`/empty sequence rejection, and `run_pipeline.sh` exit-code fixes.
+   - Pre-write unique name/slug validation (blocking sanitized & case-insensitive collisions, preserving leading zeros and user `pos_`/`neg_`/`decoy_` prefixes).
+   - Per-row outer-join dual fusion cleanly supporting mixed normal + `--dual_template_mode` (`_notpl`/`_tpl`) panels in the same batch, single `job_id`, and out-of-manifest isolation (`*_out_of_manifest.csv`).
+   - Chai-1 digest-gated resume (`input_digest` + `runner_version`) and out-of-batch stale row isolation (`*_stale_unlisted.csv`).
+   - Privacy & integrity hardening: remote MSA (`--use_msa_server`) is opt-in (OFF by default in `run_pipeline.sh`), `--custom_ag` redacted in wrapper logs, `cv_oof_predictions.csv` omits raw sequences/extra columns by default, `.dockerignore` added, strict binary label check before `int` cast, `check_release.py` rejects missing manifests/partial/unlisted `.pt` files, `setup_envs.sh` exit code fixed, and reference JSON/apo templates bundled in `abagscreen.resources`.

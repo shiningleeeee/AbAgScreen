@@ -17,10 +17,21 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --no-deps -e .
-          pip install numpy pandas scipy scikit-learn gemmi biopython pyarrow pyyaml pytest
+          pip install setuptools wheel numpy pandas scipy scikit-learn gemmi biopython pyarrow pyyaml pytest
       - name: Compile-check all Python modules
         run: python -m compileall -q src/ experiments/ scripts/ tests/
       - name: Run unit & regression tests
-        run: pytest -v
+        run: pytest -v -rs
+      - name: Verify non-editable wheel install outside repo root
+        run: |
+          python -m pip install --no-deps --no-build-isolation --force-reinstall .
+          TMP_CWD=$(mktemp -d)
+          cp examples/sample_antibodies.csv "$TMP_CWD/sample.csv"
+          (cd "$TMP_CWD" && abagscreen-predict --list_targets && \
+           abagscreen-predict --input sample.csv --targets EBV_gB --skip_stage1 \
+             --emit_boltz_dir "$TMP_CWD/b2" --emit_decoy_gfp --emit_chai1_dir "$TMP_CWD/c1")
+          test -f "$TMP_CWD/stage2_manifest.csv"
+          rm -rf "$TMP_CWD"
+          python -m pip install --no-deps --no-build-isolation -e .
       - name: Run repository integrity checks
         run: python scripts/check_release.py --allow-missing-checkpoints

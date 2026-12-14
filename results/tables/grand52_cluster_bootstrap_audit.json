@@ -3,9 +3,15 @@
   "cluster_unit": "ab_key",
   "n_boot": 10000,
   "seed": 42,
-  "note": "Each antibody in GRAND_52 appears in paired positive/negative rows across viral panels. Antibody-cluster bootstrap resamples unique ab_key clusters with replacement and retains all rows per cluster. Because panels also share target antigens (cross-clustering), leave-one-panel-out sensitivity is reported alongside cluster bootstrap.",
+  "note": "All 7 viral panels in GRAND_52 are individually positive/negative balanced (26 pos / 26 neg total), while the 26 unique ab_key clusters contain 1 to 4 rows each: 7 clusters with 1 pos / 0 neg, 14 with 1 pos / 1 neg (all in NEW_28), 3 with 1 pos / 2 neg, and 2 with 1 pos / 3 neg. Antibody-cluster bootstrap resamples unique ab_key clusters with replacement and retains all rows per cluster (allowing variable cluster sizes). Because panels also share target antigens, leave-one-panel-out sensitivity is reported alongside cluster bootstrap. For post-cutoff subsets, both fixed full-panel ranks (`ens_prank_best`) and ranks recomputed strictly within the retained subset (`ens_prank_best_subset_recomputed`) are reported.",
   "cohorts": {
     "C1_24": {
+      "cluster_label_composition": {
+        "1pos_0neg": 7,
+        "1pos_2neg": 3,
+        "1pos_3neg": 2
+      },
+      "rank_scope_note": "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset.",
       "antibody_cluster_bootstrap": {
         "n_rows": 24,
         "n_pos": 12,
@@ -66,6 +72,26 @@
             "n_valid_replicates": 9984
           },
           "ens_prank_mean": {
+            "auroc": 0.6562,
+            "ci_lo": 0.4535,
+            "ci_hi": 0.8472,
+            "delta_vs_b2": 0.1007,
+            "delta_ci_lo": -0.1458,
+            "delta_ci_hi": 0.393,
+            "p_two_sided": 0.4056,
+            "n_valid_replicates": 9984
+          },
+          "ens_prank_best_subset_recomputed": {
+            "auroc": 0.6701,
+            "ci_lo": 0.4693,
+            "ci_hi": 0.8438,
+            "delta_vs_b2": 0.1146,
+            "delta_ci_lo": -0.1636,
+            "delta_ci_hi": 0.4016,
+            "p_two_sided": 0.3904,
+            "n_valid_replicates": 9984
+          },
+          "ens_prank_mean_subset_recomputed": {
             "auroc": 0.6562,
             "ci_lo": 0.4535,
             "ci_hi": 0.8472,
@@ -148,6 +174,26 @@
           "p_two_sided": 0.3448,
           "n_valid_replicates": 10000
         },
+        "ens_prank_best_subset_recomputed": {
+          "auroc": 0.6701,
+          "ci_lo": 0.4297,
+          "ci_hi": 0.8714,
+          "delta_vs_b2": 0.1146,
+          "delta_ci_lo": -0.1016,
+          "delta_ci_hi": 0.3357,
+          "p_two_sided": 0.2992,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_mean_subset_recomputed": {
+          "auroc": 0.6562,
+          "ci_lo": 0.4037,
+          "ci_hi": 0.8681,
+          "delta_vs_b2": 0.1007,
+          "delta_ci_lo": -0.1071,
+          "delta_ci_hi": 0.3193,
+          "p_two_sided": 0.3448,
+          "n_valid_replicates": 10000
+        },
         "ens_pooled_rank_best": {
           "auroc": 0.5833,
           "ci_lo": 0.3287,
@@ -161,6 +207,10 @@
       }
     },
     "NEW_28": {
+      "cluster_label_composition": {
+        "1pos_1neg": 14
+      },
+      "rank_scope_note": "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset.",
       "antibody_cluster_bootstrap": {
         "n_rows": 28,
         "n_pos": 14,
@@ -228,6 +278,26 @@
             "delta_ci_lo": -0.2985,
             "delta_ci_hi": 0.2092,
             "p_two_sided": 0.7192,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_best_subset_recomputed": {
+            "auroc": 0.6964,
+            "ci_lo": 0.4847,
+            "ci_hi": 0.9158,
+            "delta_vs_b2": -0.0485,
+            "delta_ci_lo": -0.3061,
+            "delta_ci_hi": 0.2194,
+            "p_two_sided": 0.7246,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_mean_subset_recomputed": {
+            "auroc": 0.7015,
+            "ci_lo": 0.4974,
+            "ci_hi": 0.8954,
+            "delta_vs_b2": -0.0434,
+            "delta_ci_lo": -0.2908,
+            "delta_ci_hi": 0.2117,
+            "p_two_sided": 0.743,
             "n_valid_replicates": 10000
           },
           "ens_pooled_rank_best": {
@@ -303,6 +373,26 @@
           "p_two_sided": 0.6452,
           "n_valid_replicates": 10000
         },
+        "ens_prank_best_subset_recomputed": {
+          "auroc": 0.6964,
+          "ci_lo": 0.4615,
+          "ci_hi": 0.9,
+          "delta_vs_b2": -0.0485,
+          "delta_ci_lo": -0.2718,
+          "delta_ci_hi": 0.1684,
+          "p_two_sided": 0.6582,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_mean_subset_recomputed": {
+          "auroc": 0.7015,
+          "ci_lo": 0.4795,
+          "ci_hi": 0.8918,
+          "delta_vs_b2": -0.0434,
+          "delta_ci_lo": -0.262,
+          "delta_ci_hi": 0.1692,
+          "p_two_sided": 0.6816,
+          "n_valid_replicates": 10000
+        },
         "ens_pooled_rank_best": {
           "auroc": 0.7143,
           "ci_lo": 0.4847,
@@ -316,6 +406,13 @@
       }
     },
     "GRAND_52": {
+      "cluster_label_composition": {
+        "1pos_0neg": 7,
+        "1pos_1neg": 14,
+        "1pos_2neg": 3,
+        "1pos_3neg": 2
+      },
+      "rank_scope_note": "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset.",
       "antibody_cluster_bootstrap": {
         "n_rows": 52,
         "n_pos": 26,
@@ -383,6 +480,26 @@
             "delta_ci_lo": -0.1434,
             "delta_ci_hi": 0.1971,
             "p_two_sided": 0.741,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_best_subset_recomputed": {
+            "auroc": 0.6812,
+            "ci_lo": 0.5492,
+            "ci_hi": 0.8106,
+            "delta_vs_b2": 0.0303,
+            "delta_ci_lo": -0.1408,
+            "delta_ci_hi": 0.2019,
+            "p_two_sided": 0.7036,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_mean_subset_recomputed": {
+            "auroc": 0.676,
+            "ci_lo": 0.5434,
+            "ci_hi": 0.8087,
+            "delta_vs_b2": 0.0251,
+            "delta_ci_lo": -0.1417,
+            "delta_ci_hi": 0.1979,
+            "p_two_sided": 0.7296,
             "n_valid_replicates": 10000
           },
           "ens_pooled_rank_best": {
@@ -458,6 +575,26 @@
           "p_two_sided": 0.7612,
           "n_valid_replicates": 10000
         },
+        "ens_prank_best_subset_recomputed": {
+          "auroc": 0.6812,
+          "ci_lo": 0.5219,
+          "ci_hi": 0.8242,
+          "delta_vs_b2": 0.0303,
+          "delta_ci_lo": -0.1126,
+          "delta_ci_hi": 0.1694,
+          "p_two_sided": 0.6902,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_mean_subset_recomputed": {
+          "auroc": 0.676,
+          "ci_lo": 0.5156,
+          "ci_hi": 0.8207,
+          "delta_vs_b2": 0.0251,
+          "delta_ci_lo": -0.1229,
+          "delta_ci_hi": 0.1703,
+          "p_two_sided": 0.7466,
+          "n_valid_replicates": 10000
+        },
         "ens_pooled_rank_best": {
           "auroc": 0.6354,
           "ci_lo": 0.4762,
@@ -471,6 +608,14 @@
       }
     },
     "GRAND_POST_45": {
+      "cluster_label_composition": {
+        "0pos_1neg": 5,
+        "1pos_0neg": 5,
+        "1pos_1neg": 9,
+        "1pos_2neg": 3,
+        "1pos_3neg": 2
+      },
+      "rank_scope_note": "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset.",
       "antibody_cluster_bootstrap": {
         "n_rows": 45,
         "n_pos": 19,
@@ -538,6 +683,26 @@
             "delta_ci_lo": -0.1128,
             "delta_ci_hi": 0.2064,
             "p_two_sided": 0.5948,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_best_subset_recomputed": {
+            "auroc": 0.7136,
+            "ci_lo": 0.5721,
+            "ci_hi": 0.8577,
+            "delta_vs_b2": 0.0294,
+            "delta_ci_lo": -0.125,
+            "delta_ci_hi": 0.1982,
+            "p_two_sided": 0.6798,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_mean_subset_recomputed": {
+            "auroc": 0.7176,
+            "ci_lo": 0.5761,
+            "ci_hi": 0.8623,
+            "delta_vs_b2": 0.0334,
+            "delta_ci_lo": -0.1153,
+            "delta_ci_hi": 0.1989,
+            "p_two_sided": 0.6392,
             "n_valid_replicates": 10000
           },
           "ens_pooled_rank_best": {
@@ -613,6 +778,26 @@
           "p_two_sided": 0.5536,
           "n_valid_replicates": 10000
         },
+        "ens_prank_best_subset_recomputed": {
+          "auroc": 0.7136,
+          "ci_lo": 0.5433,
+          "ci_hi": 0.8674,
+          "delta_vs_b2": 0.0294,
+          "delta_ci_lo": -0.1047,
+          "delta_ci_hi": 0.1606,
+          "p_two_sided": 0.6614,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_mean_subset_recomputed": {
+          "auroc": 0.7176,
+          "ci_lo": 0.5484,
+          "ci_hi": 0.8725,
+          "delta_vs_b2": 0.0334,
+          "delta_ci_lo": -0.0989,
+          "delta_ci_hi": 0.167,
+          "p_two_sided": 0.6142,
+          "n_valid_replicates": 10000
+        },
         "ens_pooled_rank_best": {
           "auroc": 0.7055,
           "ci_lo": 0.5357,
@@ -626,6 +811,11 @@
       }
     },
     "NEW_POST_23": {
+      "cluster_label_composition": {
+        "0pos_1neg": 5,
+        "1pos_1neg": 9
+      },
+      "rank_scope_note": "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset.",
       "antibody_cluster_bootstrap": {
         "n_rows": 23,
         "n_pos": 9,
@@ -693,6 +883,26 @@
             "delta_ci_lo": -0.1753,
             "delta_ci_hi": 0.3247,
             "p_two_sided": 0.7384,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_best_subset_recomputed": {
+            "auroc": 0.7738,
+            "ci_lo": 0.5536,
+            "ci_hi": 1.0,
+            "delta_vs_b2": 0.0278,
+            "delta_ci_lo": -0.2321,
+            "delta_ci_hi": 0.317,
+            "p_two_sided": 0.9104,
+            "n_valid_replicates": 10000
+          },
+          "ens_prank_mean_subset_recomputed": {
+            "auroc": 0.7976,
+            "ci_lo": 0.5857,
+            "ci_hi": 0.9796,
+            "delta_vs_b2": 0.0516,
+            "delta_ci_lo": -0.1888,
+            "delta_ci_hi": 0.3266,
+            "p_two_sided": 0.762,
             "n_valid_replicates": 10000
           },
           "ens_pooled_rank_best": {
@@ -766,6 +976,26 @@
           "delta_ci_lo": -0.1518,
           "delta_ci_hi": 0.2857,
           "p_two_sided": 0.6518,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_best_subset_recomputed": {
+          "auroc": 0.7738,
+          "ci_lo": 0.5098,
+          "ci_hi": 1.0,
+          "delta_vs_b2": 0.0278,
+          "delta_ci_lo": -0.2157,
+          "delta_ci_hi": 0.2808,
+          "p_two_sided": 0.8616,
+          "n_valid_replicates": 10000
+        },
+        "ens_prank_mean_subset_recomputed": {
+          "auroc": 0.7976,
+          "ci_lo": 0.553,
+          "ci_hi": 0.9833,
+          "delta_vs_b2": 0.0516,
+          "delta_ci_lo": -0.1667,
+          "delta_ci_hi": 0.2875,
+          "p_two_sided": 0.6826,
           "n_valid_replicates": 10000
         },
         "ens_pooled_rank_best": {

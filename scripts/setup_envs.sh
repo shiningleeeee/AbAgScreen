@@ -43,4 +43,6 @@ echo ""
 echo "Setup complete. Export environment variables before calling scripts/run_pipeline.sh:"
 echo "  export STAGE1_PY=$CONDA_BASE/envs/abagscreen_s1/bin/python"
 echo "  export BOLTZ_BIN=$CONDA_BASE/envs/abagscreen_boltz/bin/boltz"
-[[ "$WITH_CHAI1" == "1" ]] && echo "  export CHAI1_PY=$CHAI1_VENV/bin/python"
+if [[ "$WITH_CHAI1" == "1" ]]; then
+  echo "  export CHAI1_PY=$CHAI1_VENV/bin/python"
+fi
