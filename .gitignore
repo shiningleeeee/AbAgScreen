@@ -7,6 +7,7 @@ __pycache__/
 dist/
 build/
 .venv/
+.venv_*/
 venv*/
 
 # OS / Editors
@@ -15,19 +16,18 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Private / Sensitive data (NEVER commit!)
-blind_test*/
+# Local secrets and private data
 private*/
 .env
 *.key
 *.pem
 
-# Raster image guard (this repository uses pure-vector .svg figures ONLY)
+# Raster images
 *.png
 *.jpg
 *.jpeg
 
-# Heavy run outputs, caches, MSAs & logs
+# Run outputs, caches, MSAs, and archives
 logs/
 runs/
 data/cache/
@@ -42,7 +42,5 @@ chai1_out/
 *.part
 *.download_tmp_*
 
-# --- Stage-1 Checkpoints (13 files, 9.2-14 MB each, 165 MB total; ALL < 100 MB limit) ---
-# Default: ignored so `git push` is ~15 MB (upload checkpoints_v3.tar.gz as a GitHub Release asset).
-# To commit the 13 v3 checkpoints directly into Git, comment out the line below:
+# Stage-1 model checkpoints (hosted on GitHub Releases)
 checkpoints/*.pt

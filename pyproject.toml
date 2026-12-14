@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "viral-aai-funnel"
+name = "abagscreen"
 version = "0.1.0"
-description = "100% open-source two-stage viral antibody-antigen screening funnel (paired IgBert + ESM-2 -> Boltz-2.2.1 / Chai-1 v2)"
+description = "Two-stage antibody-antigen screening and epitope mapping pipeline combining sequence models (IgBert, ESM-2) with 3D co-folding (Boltz-2, Chai-1)."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Xiang Li" }]
@@ -26,13 +26,13 @@ stage1 = ["torch>=2.2", "transformers>=4.40", "h5py>=3.10", "einops>=0.7", "matp
 dev = ["pytest>=8.0", "ruff>=0.6"]
 
 [project.urls]
-Homepage = "https://github.com/shiningleeeee/viral-aai-funnel"
-Repository = "https://github.com/shiningleeeee/viral-aai-funnel"
+Homepage = "https://github.com/shiningleeeee/AbAgScreen"
+Repository = "https://github.com/shiningleeeee/AbAgScreen"
 
 [project.scripts]
-viral-aai-predict = "viral_aai.predict_v3:main"
-viral-aai-chai1 = "viral_aai.run_chai1:main"
-viral-aai-finetune = "viral_aai.finetune_fewshot:main"
+abagscreen-predict = "abagscreen.predict_v3:main"
+abagscreen-chai1 = "abagscreen.run_chai1:main"
+abagscreen-finetune = "abagscreen.finetune_fewshot:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

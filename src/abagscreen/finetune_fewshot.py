@@ -1,17 +1,17 @@
 """
-Safe Clonotype-Grouped Few-Shot Adaptation CLI (Anti-Overfitting Guarded).
+Clonotype-grouped few-shot adaptation CLI for Stage-1 models.
 
-Given a small lab-validated CSV (columns: name, vh, vl, label [0/1]; optional target),
-automatically runs strict 5-fold clonotype-grouped (CDR-H3 + VH >=85% identity) CV comparing:
-  1) zero_shot_dual      : untouched v3_dual_cdr_exp ensemble (baseline)
-  2) proto_max_cos       : 0-parameter nearest-positive cosine similarity on frozen paired IgBert+ESM2
-  3) l2_linear_probe     : heavily regularized LogisticRegression (C in {0.005, 0.02, 0.1}) on frozen features
-  4) replay_dual_head    : head-only experience replay mixed with general SAbDab/ASD training negatives+positives
+Given a labeled CSV (columns: name, vh, vl, label [0/1]; optional target), runs 5-fold
+clonotype-grouped (VH >=85% identity) cross-validation comparing:
+  1) zero_shot_dual      : base v3_dual_cdr_exp ensemble
+  2) proto_max_cos       : nearest-positive cosine similarity on frozen paired IgBert + ESM-2 features
+  3) l2_linear_probe     : L2-regularized logistic regression (C in {0.005, 0.02, 0.1})
+  4) replay_dual_head    : head-only fine-tuning with general SAbDab/ASD replay samples
 
-Safety gates (prevents overfitting & catastrophic forgetting discovered in our LOCO audit):
-  - Warns loudly if n_pos < 5 (recommends keeping zero_shot_dual, as proven on EBNA1 n=2!).
-  - Refuses to export replay weights if general frozen TestC3 drops by > --max_forgetting (default 0.015).
-  - Saves lightweight joblib linear probe (--out_probe) if l2_linear_probe wins CV.
+Safeguards:
+  - Warns when n_pos < 5 (zero-shot is usually preferable at very small sample sizes).
+  - Blocks replay export if general TestC3 AUROC drops by more than --max_forgetting (default 0.015).
+  - Saves a joblib linear probe (--out_probe) when l2_linear_probe wins CV.
 
 Example:
   python src/finetune_fewshot.py \

@@ -7,8 +7,8 @@ from sklearn.metrics import roc_auc_score
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from viral_aai.predict_v3 import fuse_dual_model_scores, parse_boltz_outputs
-from viral_aai.run_chai1 import convert_boltz_csv_to_aligned_pqt
+from abagscreen.predict_v3 import fuse_dual_model_scores, parse_boltz_outputs
+from abagscreen.run_chai1 import convert_boltz_csv_to_aligned_pqt
 
 
 def _make_synthetic_cif(path: Path, salt_dist: float = 3.0, gly_dist: float = 4.5, add_nag: bool = True):
@@ -130,14 +130,14 @@ class TestParsersAndFusion(unittest.TestCase):
     def test_lazy_import_no_torch_for_list_targets(self):
         code = (
             "import sys; sys.path.insert(0, 'src'); "
-            "import viral_aai.predict_v3 as p; "
+            "import abagscreen.predict_v3 as p; "
             "assert 'torch' not in sys.modules and 'transformers' not in sys.modules"
         )
         subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), check=True)
 
     def test_embed_helpers_contain_lazy_transformers_import(self):
         import inspect
-        import viral_aai.predict_v3 as p
+        import abagscreen.predict_v3 as p
         for fn in (p.embed_esm2, p.embed_paired_igbert):
             src = inspect.getsource(fn)
             self.assertIn("import torch", src)

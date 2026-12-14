@@ -1,9 +1,9 @@
 """
-Production Chai-1 v2 Co-Folding Runner (`chai_lab==0.6.1`).
-  - Strict cross-interface `per_chain_pair_iptm` (Ab [0,1] <-> Ag [2..]) & symmetric PAE/PDE.
-  - `--boltz_msa_dir`: auto-converts Boltz-2 `.csv` MSAs -> Chai-1 `.aligned.pqt` (collision-free keys).
-  - Built-in in-process `pandas >= 3.0` groupby compatibility patch for `chai_lab`.
-  - In-RAM TorchScript cache + longest-first ordering + `2+2` OOM fallback + resume-safe CSV.
+Chai-1 v2 co-folding runner (`chai_lab==0.6.1`).
+  - Cross-interface `per_chain_pair_iptm` (Ab [0,1] <-> Ag [2..]) and symmetric PAE/PDE.
+  - `--boltz_msa_dir`: converts Boltz-2 `.csv` MSAs to Chai-1 `.aligned.pqt`.
+  - In-process `pandas >= 3.0` groupby compatibility patch for `chai_lab`.
+  - TorchScript cache, longest-first ordering, per-module CPU offload fallback, and resume-safe CSV output.
 """
 from __future__ import annotations
 import argparse, gc, hashlib, re, shutil, time
@@ -151,6 +151,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--recycles", type=int, default=3); ap.add_argument("--steps", type=int, default=75)
     ap.add_argument("--samples", type=int, default=4); ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda:0"); ap.add_argument("--convert_msa_only", action="store_true")
+    ap.add_argument("--offload_modules", action="store_true",
+                    help="Move TorchScript modules back to CPU after each forward call to reduce peak VRAM")
     args = ap.parse_args(argv)
 
     fastas = ([Path(args.fasta)] if args.fasta else []) + (sorted(Path(args.fasta_dir).glob("*.fasta")) if args.fasta_dir else [])
@@ -164,12 +166,32 @@ def main(argv: list[str] | None = None) -> None:
 
     import torch, chai_lab.chai1 as c1
     _patch_chai_pandas3_compat()
+    offload_state = {"enabled": bool(args.offload_modules)}
     cache: dict[str, torch.jit.ScriptModule] = {}
+
+    class _OffloadWrapper(c1.ModuleWrapper):
+        """Move each TorchScript component to GPU only during forward() to save VRAM."""
+        def __init__(self, mod: torch.jit.ScriptModule, dev: torch.device):
+            super().__init__(mod)
+            self._target_device = dev
+
+        def forward(self, *f_args, **f_kwargs):
+            self.module.to(self._target_device)
+            try:
+                return super().forward(*f_args, **f_kwargs)
+            finally:
+                self.module.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
     def _cached_load(k: str, dev: torch.device):
         if k not in cache:
             torch.jit.set_fusion_strategy([("STATIC", 0), ("DYNAMIC", 0)])
             cache[k] = torch.jit.load(c1.chai1_component(k), map_location="cpu")
+        if offload_state["enabled"]:
+            return _OffloadWrapper(cache[k], dev)
         return c1.ModuleWrapper(cache[k].to(dev))
+
     c1.load_exported = _cached_load
     def _offload():
         for m in cache.values(): m.to("cpu")
@@ -209,10 +231,15 @@ def main(argv: list[str] | None = None) -> None:
         if jid in done: continue
         jt0 = time.time()
         if torch.cuda.is_available(): torch.cuda.reset_peak_memory_stats()
+        if tot > 1024 and not offload_state["enabled"]:
+            print(f"[WARN] {jid}: total length {tot} aa > 1024 enters Chai-1's 1536-token bucket; enabling module offload.", flush=True)
+            offload_state["enabled"] = True
         try:
             res, mode = _batch(fp, out_root/jid, args.samples, args.seed, vhl+vll, nag), f"{args.samples}x1"
         except torch.cuda.OutOfMemoryError:
-            _offload(); h = max(1, args.samples//2)
+            _offload()
+            offload_state["enabled"] = True
+            h = max(1, args.samples//2)
             res = _batch(fp, out_root/jid/"s0", h, args.seed, vhl+vll, nag) + (
                   _batch(fp, out_root/jid/"s1", args.samples-h, args.seed+1, vhl+vll, nag) if args.samples > h else [])
             mode = f"{h}+{args.samples-h}"

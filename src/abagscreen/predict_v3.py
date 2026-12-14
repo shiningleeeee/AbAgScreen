@@ -1,28 +1,26 @@
 """
-Production Two-Stage Antibody Screening CLI (MultiSAAI-MC v3 + CDR-DualEncoder v3 -> Boltz-2.2.1).
+Two-stage antibody-antigen screening CLI (IgBert + ESM-2 Stage 1 -> Boltz-2 / Chai-1 Stage 2).
 
-Evidence-backed defaults (validated on n=52 6-target benchmark + live blind tests):
-  - Stage 1 (Sequence): TRUE paired IgBert ([CLS] VH [SEP] VL [SEP]) + ESM-2 650M hybrid ensemble.
-    * Outputs BOTH absolute probability AND cross-target relative margin (`rel_margin_<target>`)
-      when >=2 targets are scored, exposing globally inflated long/aromatic CDR-H3 baselines.
-    * Default zero-shot weights (`v3_dual_cdr_exp_seed*.pt`); pass `--use_prod` for replay-adapted
-      weights (`v3_prod_dual_seed*.pt`, TestC3=0.5890). For tiny-N targets (EBNA1 n=2, gB n=4),
-      prefer zero-shot until internal wet-lab data are added via `src/finetune_fewshot.py`.
-    * Note on disordered antigens (e.g., `EBV_EBNA1_1_120`): use exact truncated segment in Stage 1
-      + check `n_polar_35_mean` salt-bridge/polar counts; do NOT rely on Boltz-2 ipTM on IDRs.
+Summary of defaults:
+  - Stage 1 (Sequence): paired IgBert ([CLS] VH [SEP] VL [SEP]) + ESM-2 650M hybrid ensemble.
+    * Reports both absolute probabilities and cross-target relative margins (`rel_margin_<target>`)
+      when >=2 targets are scored, to flag broadly elevated CDR-H3 baselines.
+    * Uses zero-shot weights (`v3_dual_cdr_exp_seed*.pt`) by default; pass `--use_prod` for
+      replay-adapted weights (`v3_prod_dual_seed*.pt`). For small-sample targets (EBNA1, gB),
+      zero-shot is recommended until local experimental data are added via `src/finetune_fewshot.py`.
+    * For disordered antigen regions (e.g., `EBV_EBNA1_1_120`), match the construct length in
+      Stage 1 and avoid relying on Boltz-2 ipTM alone.
   - Stage 2 YAML emitter (`--emit_boltz_dir`):
-    * Automatically folds identical homooligomer chains (e.g., `CHIKV_E2_AB_trimer`,
-      `EBV_gB_D34_trimer`, `EBV_gB_D1_trimer`) using Boltz-2 `id: [C, D, E]` shared-entity syntax.
-    * Supports `--dual_template_mode` (emits BOTH un-templated AND apo-templated YAMLs for targets
-      with apo templates, capturing both rigid [8tnt] and flexible-loop quaternary [9ivj] epitopes!).
-    * Supports `--emit_decoy_gfp` (universal GFP 1EMA, 221 aa) for multi-sample stickiness flagging.
-  - Stage 2 Parser (`--parse_boltz_dir`):
-    * Default ranking: `ab_ag_iptm_best` (validated on independent degree-balanced NEW_28 = 0.745;
-      naive 1.0x GFP subtraction is NOT default because it hurts normal non-sticky Abs, p=0.042).
-    * Also outputs `ab_ag_iptm_top2`, `ab_ag_iptm_mean`, `n_ge_060` (e.g., 5/8 vs 1/8!),
-      `min_sym_pae_best`, `top10_pae_best`, `cdr_frac_best`, `n_polar_35_mean`, `pose_jaccard`.
-    * Robust multi-sample `HIGH_STICKY` flag: triggers when `gfp_mean >= 0.55` OR
-      `gfp_frac_ge_060 >= 0.50` (avoids false alarms from a single 1/8 outlier sample!).
+    * Collapses identical homooligomer chains (e.g., `CHIKV_E2_AB_trimer`, `EBV_gB_D34_trimer`,
+      `EBV_gB_D1_trimer`) into Boltz-2 shared-entity `id: [C, D, E]` syntax.
+    * `--dual_template_mode` (alias `--dual_template`) emits both un-templated and apo-templated
+      YAMLs when an apo template is available.
+    * `--emit_decoy_gfp` adds a GFP (`1EMA`, 221 aa) decoy per unique antibody for stickiness checks.
+  - Stage 2 parser (`--parse_boltz_dir`):
+    * Ranks by `ab_ag_iptm_best` by default; reports `ab_ag_iptm_top2`, `ab_ag_iptm_mean`,
+      `n_ge_060`, `min_sym_pae_best`, `top10_pae_best`, `cdr_frac_best`, `n_polar_35_mean`,
+      and `pose_jaccard`.
+    * Flags `HIGH_STICKY` when `gfp_mean >= 0.55` or `gfp_frac_ge_060 >= 0.50`.
 """
 import argparse
 import json
@@ -532,30 +530,30 @@ def fuse_dual_model_scores(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Two-Stage Antibody-Antigen Screening CLI (v3 + Boltz-2.2.1)")
-    ap.add_argument("--list_targets", action="store_true", help="List built-in viral antigen target keys and exit")
+    ap = argparse.ArgumentParser(description="AbAgScreen two-stage antibody-antigen screening CLI")
+    ap.add_argument("--list_targets", action="store_true", help="List built-in reference antigen keys and exit")
     ap.add_argument("--ref_json", default="data/processed/reference_viral_antigens.json")
     ap.add_argument("--checkpoint_dir", default="checkpoints")
     ap.add_argument("--input", default=None, help="CSV with columns: name (optional), vh, vl")
     ap.add_argument("--targets", nargs="*", default=["EBV_gB", "EBV_gH_gL_gp42", "EBV_EBNA1_DBD", "CHIKV_E2_AB_trimer"])
     ap.add_argument("--custom_ag", default=None, help="Custom antigen sequence (use '|' between chains)")
     ap.add_argument("--use_prod", action="store_true",
-                    help="Use production replay-adapted v3_prod_dual_seed*.pt (prefer zero-shot for EBNA1/gB!)")
+                    help="Use replay-adapted v3_prod_dual_seed*.pt (prefer default zero-shot for EBNA1/gB)")
     ap.add_argument("--w_msmc", type=float, default=0.45)
     ap.add_argument("--out", default="results/stage1_v3_scores.csv")
     ap.add_argument("--emit_boltz_dir", default=None, help="Emit Boltz-2 YAMLs for top-K Stage-1 hits per target")
     ap.add_argument("--emit_chai1_dir", default=None, help="Emit Chai-1 FASTAs for top-K Stage-1 hits per target")
     ap.add_argument("--top_k", type=int, default=20)
-    ap.add_argument("--template_dir", default="auto", help="Apo template dir (auto -> templates/ or boltz_c2/templates/)")
+    ap.add_argument("--template_dir", default="auto", help="Apo template directory (default: auto -> templates/)")
     ap.add_argument("--template_cif", default=None, help="Custom apo template .cif (used with --custom_ag)")
     ap.add_argument("--template_chains", nargs="*", default=None)
     ap.add_argument("--template_force", action="store_true", help="Set force: true on attached templates")
     ap.add_argument("--template_threshold", type=float, default=2.5)
-    ap.add_argument("--dual_template_mode", action="store_true",
-                    help="For targets with apo templates, emit BOTH un-templated AND force:true apo-templated YAMLs (captures rigid + flexible-loop quaternary epitopes!)")
+    ap.add_argument("--dual_template_mode", "--dual_template", dest="dual_template_mode", action="store_true",
+                    help="Emit both un-templated and force:true apo-templated YAMLs when an apo template exists")
     ap.add_argument("--no_templates", action="store_true", help="Emit un-templated Boltz-2 YAMLs")
     ap.add_argument("--add_nglycans", action="store_true",
-                    help="Attach covalent NAG (Asn ND2 -> NAG C1) at N-X-S/T sequons. Use for 3D EPITOPE LOCALIZATION on hyper-glycosylated antigens (e.g. EBV_gp350), NOT binary ranking!")
+                    help="Attach covalent NAG (Asn ND2 -> NAG C1) at N-X-S/T sequons (recommended for epitope mapping on hyper-glycosylated antigens, not binary ranking)")
     ap.add_argument("--emit_decoy_gfp", action="store_true",
                     help="Emit DECOY_GFP (1EMA, 221 aa) YAML per unique candidate Ab for multi-sample stickiness flag")
     ap.add_argument("--parse_boltz_dir", default=None,

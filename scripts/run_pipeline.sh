@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# One-click end-to-end runner: CSV -> Stage-1 -> Boltz-2.2.1 -> [optional Chai-1 v2] -> Dual-Model Fusion.
+# End-to-end runner: CSV -> Stage 1 -> Boltz-2.2.1 -> [optional Chai-1 v2] -> rank fusion.
 #
-# Example (Stage-1 + Boltz-2 + GFP decoy):
+# Example (Stage 1 + Boltz-2 + GFP decoy):
 #   bash scripts/run_pipeline.sh \
 #     --input examples/sample_antibodies.csv \
 #     --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350" \
 #     --out_dir runs/demo --top_k 10 --gfp_decoy
 #
-# Example (Full heterogeneous Boltz-2 + Chai-1 dual-model pipeline):
+# Example (Boltz-2 + Chai-1 dual-model workflow):
 #   bash scripts/run_pipeline.sh \
 #     --input examples/sample_antibodies.csv \
 #     --targets "EBV_gB EBV_gp350" --out_dir runs/demo_dual --top_k 5 --with_chai1
@@ -131,7 +131,7 @@ if [[ "$WITH_CHAI1" == "1" ]]; then
     --out_csv "$OUT_DIR/chai1_scores.csv" \
     --recycles "$RECYCLES" --steps "$STEPS" --samples "$SAMPLES" --seed "$SEED"
 
-  echo "=== [Fusion] Zero-tuning 50/50 dual-model rank fusion ==="
+  echo "=== [Fusion] Dual-model 50/50 rank fusion ==="
   run_cmd "$STAGE1_PY" src/predict_v3.py \
     --fuse_boltz_csv "$OUT_DIR/boltz2_scores.csv" \
     --fuse_chai1_csv "$OUT_DIR/chai1_scores.csv" \
@@ -139,7 +139,7 @@ if [[ "$WITH_CHAI1" == "1" ]]; then
 fi
 
 echo ""
-echo "Pipeline finished! Key outputs in $OUT_DIR/:"
+echo "Pipeline finished. Outputs written to $OUT_DIR/:"
 echo "  - $OUT_DIR/stage1_scores.csv"
 echo "  - $OUT_DIR/boltz2_scores.csv"
 [[ "$WITH_CHAI1" == "1" ]] && echo "  - $OUT_DIR/chai1_scores.csv" && echo "  - $OUT_DIR/dual_model_fused.csv"

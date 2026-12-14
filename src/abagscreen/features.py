@@ -110,12 +110,27 @@ def annotate_cdr_approx(seq: str, is_heavy: bool = True) -> np.ndarray:
     else:
         s2, e2 = min(w1 + 14, L), min(w1 + 20, L)
     cdr[s2:e2, 1] = 1.0
-    # Conserved C104 (second Cys near end, around L-38 .. L-14)
-    c2_candidates = [i for i in range(max(w1 + 35, 75), max(L - 10, 76)) if i < L and seq[i] == "C"]
-    c2 = c2_candidates[-1] if c2_candidates else max(e2 + 25, L - 22)
-    # Conserved WG.G (H) or FG.G (L) after c2
-    m = re.search(r"[WF]G.G", seq[c2 + 3:])
-    j_start = (c2 + 3 + m.start()) if m else min(c2 + 14, L)
+    # Conserved C104 (Chothia C92) near FR3/CDR3 boundary (~75 .. L-10).
+    # Prefer the canonical [YF][YFH]C FR3 motif so intra-CDR-H3 disulfide cysteines
+    # (e.g., IGHD2 loops) do not truncate CDR-H3.
+    lo = max(w1 + 35, 75)
+    hi = max(L - 10, lo + 1)
+    motif_hits = [
+        m.end() - 1
+        for m in re.finditer(r"[YF][YFH]C", seq)
+        if lo <= m.end() - 1 < min(hi, L)
+    ]
+    if motif_hits:
+        c2 = motif_hits[0]
+    else:
+        c2_candidates = [i for i in range(lo, min(hi, L)) if seq[i] == "C"]
+        if c2_candidates:
+            c2 = next((i for i in c2_candidates if i >= 84), c2_candidates[-1])
+        else:
+            c2 = max(e2 + 25, L - 22)
+    # Conserved WG.G (H) or FG.G (L) J-motif after c2 (prefer match near C-terminus)
+    j_matches = list(re.finditer(r"[WF]G.G", seq[c2 + 3:]))
+    j_start = (c2 + 3 + j_matches[-1].start()) if j_matches else min(c2 + 14, L)
     cdr[min(c2 + 1, L):min(j_start, L), 2] = 1.0
     return cdr
 

@@ -5,7 +5,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from viral_aai.predict_v3 import (
+from abagscreen.predict_v3 import (
     _glycan_chain_id, clean_seq, find_nglycan_sequons_1based,
     write_boltz_yaml, write_chai1_fasta,
 )

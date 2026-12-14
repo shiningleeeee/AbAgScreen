@@ -5,8 +5,8 @@ import gemmi, numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from viral_aai.features import annotate_cdr_approx, compute_antibody_bio, compute_antigen_chain_bio
-from viral_aai.predict_v3 import find_nglycan_sequons_1based
+from abagscreen.features import annotate_cdr_approx, compute_antibody_bio, compute_antigen_chain_bio
+from abagscreen.predict_v3 import find_nglycan_sequons_1based
 
 
 class TestFeaturesAndRepo(unittest.TestCase):
@@ -16,16 +16,29 @@ class TestFeaturesAndRepo(unittest.TestCase):
         cm_h = annotate_cdr_approx(vh, True)
         self.assertEqual(cm_h.shape, (len(vh), 3))
         self.assertTrue(cm_h[:, 2].sum() >= 5)  # CDR-H3 detected
-        ab_b = compute_antibody_bio(vh, vl)
+        ab_h = compute_antibody_bio(vh, is_heavy=True)
+        ab_l = compute_antibody_bio(vl, is_heavy=False)
         ag_b = compute_antigen_chain_bio("ACDEFGHIKLMNPQRSTVWY" * 5)
-        self.assertTrue(np.isfinite(ab_b).all() and np.isfinite(ag_b).all())
+        self.assertTrue(np.isfinite(ab_h).all() and np.isfinite(ab_l).all() and np.isfinite(ag_b).all())
+
+    def test_cdr_h3_with_internal_disulfide(self):
+        # Synthetic VH containing an IGHD2-like intra-CDR-H3 C...C loop
+        vh_cys = (
+            "EVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYC"
+            "ARDGYCSSTSCYFDY"
+            "WGQGTLVTVSS"
+        )
+        cm = annotate_cdr_approx(vh_cys, is_heavy=True)
+        cdr3_idx = np.where(cm[:, 2] > 0.5)[0]
+        cdr3_seq = "".join(vh_cys[i] for i in cdr3_idx)
+        self.assertEqual(cdr3_seq, "ARDGYCSSTSCYFDY")
 
     def test_optional_torch_model_forward(self):
         try:
             import torch
         except ImportError:
             self.skipTest("torch not installed in lightweight CI")
-        from viral_aai.models_v3 import CDRDualEncoderV3
+        from abagscreen.models_v3 import CDRDualEncoderV3
         m = CDRDualEncoderV3(d_ab_feat=11572, d_ag_feat=2580).eval()
         with torch.no_grad():
             out = m(torch.zeros(2, 11572), torch.zeros(2, 2580))[0]

@@ -22,5 +22,5 @@ jobs:
         run: python -m compileall -q src/ experiments/ scripts/ tests/
       - name: Run unit & regression tests
         run: pytest -v
-      - name: Run release hygiene & SVG-only guard
+      - name: Run repository integrity checks
         run: python scripts/check_release.py --allow-missing-checkpoints

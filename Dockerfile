@@ -1,8 +1,8 @@
-# Dual-environment CUDA container for viral-aai-funnel (Stage-1 + Boltz-2.2.1 + optional Chai-1 v2)
-# Build (default Stage-1 + Boltz-2):
-#   docker build -t viral-aai-funnel .
+# Dual-environment CUDA container for AbAgScreen (Stage 1 + Boltz-2.2.1 + optional Chai-1 v2)
+# Build (default Stage 1 + Boltz-2):
+#   docker build -t abagscreen .
 # Build with optional Chai-1 v2:
-#   docker build --build-arg INSTALL_CHAI1=1 -t viral-aai-funnel:dual .
+#   docker build --build-arg INSTALL_CHAI1=1 -t abagscreen:dual .
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
 
 ARG INSTALL_CHAI1=0
@@ -43,5 +43,5 @@ ENV STAGE1_PY=/opt/conda/envs/stage1/bin/python \
     BOLTZ_BIN=/opt/conda/envs/boltz/bin/boltz \
     CHAI1_PY=/opt/venv_chai1/bin/python
 
-ENTRYPOINT ["/opt/conda/envs/stage1/bin/viral-aai-predict"]
+ENTRYPOINT ["/opt/conda/envs/stage1/bin/abagscreen-predict"]
 CMD ["--help"]
