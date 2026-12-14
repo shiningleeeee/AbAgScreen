@@ -88,19 +88,38 @@ def compute_antigen_chain_bio(seq: str) -> np.ndarray:
     return out
 
 
-def annotate_cdr_approx(seq: str, is_heavy: bool = True) -> np.ndarray:
+def annotate_cdr_approx_with_meta(seq: str, is_heavy: bool = True) -> tuple[np.ndarray, dict]:
     """
-    Fast anchor-based IMGT-like CDR1/CDR2/CDR3 loop mask [L, 3].
-    Uses conserved Cys23, Trp41, Cys104, and [WF]G.G J-motif anchors.
+    Heuristic anchor-based CDR1/CDR2/CDR3 loop mask [L, 3] plus diagnostic metadata.
+    Uses conserved Cys23, Trp41, Cys104 ([YF][YFH]C preferred), and [WF]G.G J-motif anchors.
     """
     L = len(seq)
     cdr = np.zeros((L, 3), dtype=np.float32)
+    meta = {
+        "length": L,
+        "used_fallback": False,
+        "fallback_reasons": [],
+        "c23": None,
+        "w41": None,
+        "c104": None,
+        "j_start": None,
+    }
     if L < 75:
-        return cdr
+        meta["used_fallback"] = True
+        meta["fallback_reasons"].append("short_seq_lt_75")
+        return cdr, meta
     # Conserved C23 (around idx 18..27)
-    c1 = next((i for i in range(17, min(30, L)) if seq[i] == "C"), 22)
+    c1 = next((i for i in range(17, min(30, L)) if seq[i] == "C"), None)
+    if c1 is None:
+        c1 = 22
+        meta["used_fallback"] = True
+        meta["fallback_reasons"].append("missing_c23")
     # Conserved W41 (around c1+10 .. c1+22)
-    w1 = next((i for i in range(c1 + 9, min(c1 + 24, L)) if seq[i] == "W"), min(c1 + 14, L - 1))
+    w1 = next((i for i in range(c1 + 9, min(c1 + 24, L)) if seq[i] == "W"), None)
+    if w1 is None:
+        w1 = min(c1 + 14, L - 1)
+        meta["used_fallback"] = True
+        meta["fallback_reasons"].append("missing_w41")
     # CDR1: between c1+4 and w1-2
     s1, e1 = min(c1 + 4, L), min(max(c1 + 5, w1 - 2), L)
     cdr[s1:e1, 0] = 1.0
@@ -126,12 +145,31 @@ def annotate_cdr_approx(seq: str, is_heavy: bool = True) -> np.ndarray:
         c2_candidates = [i for i in range(lo, min(hi, L)) if seq[i] == "C"]
         if c2_candidates:
             c2 = next((i for i in c2_candidates if i >= 84), c2_candidates[-1])
+            meta["used_fallback"] = True
+            meta["fallback_reasons"].append("noncanonical_c104_motif")
         else:
             c2 = max(e2 + 25, L - 22)
+            meta["used_fallback"] = True
+            meta["fallback_reasons"].append("missing_c104")
     # Conserved WG.G (H) or FG.G (L) J-motif after c2 (prefer match near C-terminus)
     j_matches = list(re.finditer(r"[WF]G.G", seq[c2 + 3:]))
-    j_start = (c2 + 3 + j_matches[-1].start()) if j_matches else min(c2 + 14, L)
+    if j_matches:
+        j_start = c2 + 3 + j_matches[-1].start()
+    else:
+        j_start = min(c2 + 14, L)
+        meta["used_fallback"] = True
+        meta["fallback_reasons"].append("missing_j_motif")
     cdr[min(c2 + 1, L):min(j_start, L), 2] = 1.0
+    meta["c23"], meta["w41"], meta["c104"], meta["j_start"] = c1, w1, c2, j_start
+    return cdr, meta
+
+
+def annotate_cdr_approx(seq: str, is_heavy: bool = True) -> np.ndarray:
+    """
+    Fast heuristic anchor-based CDR1/CDR2/CDR3 loop mask [L, 3].
+    Uses conserved Cys23, Trp41, Cys104, and [WF]G.G J-motif anchors.
+    """
+    cdr, _ = annotate_cdr_approx_with_meta(seq, is_heavy=is_heavy)
     return cdr
 
 

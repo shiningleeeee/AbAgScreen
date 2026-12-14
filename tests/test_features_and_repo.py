@@ -69,7 +69,10 @@ class TestFeaturesAndRepo(unittest.TestCase):
         self.assertEqual(len(svgs), 12)
         for s in svgs:
             ET.fromstring(s.read_text(encoding="utf-8"))
-        pngs = [p for p in ROOT.rglob("*.png") if ".git" not in p.parts]
+        pngs = [
+            p for p in ROOT.rglob("*.png")
+            if not any(part == ".git" or part.startswith((".venv", "venv")) for part in p.relative_to(ROOT).parts)
+        ]
         self.assertEqual(len(pngs), 0, f"Found unexpected PNGs: {pngs}")
 
 

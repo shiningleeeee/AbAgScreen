@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end runner: CSV -> Stage 1 -> Boltz-2.2.1 -> [optional Chai-1 v2] -> rank fusion.
+# End-to-end runner: CSV -> [Stage 1 | --skip_stage1] -> Boltz-2.2.1 -> [optional Chai-1 v2] -> rank fusion.
 #
 # Example (Stage 1 + Boltz-2 + GFP decoy):
 #   bash scripts/run_pipeline.sh \
@@ -34,6 +34,7 @@ ADD_NGLYCANS=0
 GFP_DECOY=0
 WITH_CHAI1=0
 USE_PROD=0
+SKIP_STAGE1=0
 NO_KERNELS=1
 DRY_RUN=0
 
@@ -49,11 +50,12 @@ while [[ $# -gt 0 ]]; do
     --recycles) RECYCLES="$2"; shift 2 ;;
     --msa_subsample) MSA_SUBSAMPLE="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
-    --dual_template) DUAL_TPL=1; shift ;;
+    --dual_template|--dual_template_mode) DUAL_TPL=1; shift ;;
     --add_nglycans) ADD_NGLYCANS=1; shift ;;
     --gfp_decoy) GFP_DECOY=1; shift ;;
     --with_chai1) WITH_CHAI1=1; shift ;;
     --use_prod) USE_PROD=1; shift ;;
+    --skip_stage1) SKIP_STAGE1=1; shift ;;
     --no_msa_server) USE_MSA_SERVER=0; shift ;;
     --use_kernels) NO_KERNELS=0; shift ;;
     --dry_run) DRY_RUN=1; shift ;;
@@ -61,7 +63,8 @@ while [[ $# -gt 0 ]]; do
       sed -n '2,15p' "$0"
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
-      echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1] [--use_prod] [--dry_run]"
+      echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
+      echo "       [--use_prod] [--skip_stage1] [--dry_run]"
       exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -81,7 +84,7 @@ run_cmd() {
 
 mkdir -p "$OUT_DIR"
 
-# ---- Step 1: Stage-1 sequence scoring + YAML / FASTA emission ----
+# ---- Step 1: Stage-1 sequence scoring (or direct emit with --skip_stage1) ----
 S1_ARGS=(src/predict_v3.py --input "$INPUT" --out "$OUT_DIR/stage1_scores.csv"
          --emit_boltz_dir "$OUT_DIR/boltz_yamls" --top_k "$TOP_K")
 if [[ -n "$CUSTOM_AG" ]]; then
@@ -91,13 +94,18 @@ else
   T_ARR=($TARGETS)
   S1_ARGS+=(--targets "${T_ARR[@]}")
 fi
-[[ "$USE_PROD" == "1" ]] && S1_ARGS+=(--use_prod)
-[[ "$DUAL_TPL" == "1" ]] && S1_ARGS+=(--dual_template_mode)
-[[ "$ADD_NGLYCANS" == "1" ]] && S1_ARGS+=(--add_nglycans)
-[[ "$GFP_DECOY" == "1" ]] && S1_ARGS+=(--emit_decoy_gfp)
-[[ "$WITH_CHAI1" == "1" ]] && S1_ARGS+=(--emit_chai1_dir "$OUT_DIR/chai1_fastas")
+if [[ "$USE_PROD" == "1" ]]; then S1_ARGS+=(--use_prod); fi
+if [[ "$SKIP_STAGE1" == "1" ]]; then S1_ARGS+=(--skip_stage1); fi
+if [[ "$DUAL_TPL" == "1" ]]; then S1_ARGS+=(--dual_template_mode); fi
+if [[ "$ADD_NGLYCANS" == "1" ]]; then S1_ARGS+=(--add_nglycans); fi
+if [[ "$GFP_DECOY" == "1" ]]; then S1_ARGS+=(--emit_decoy_gfp); fi
+if [[ "$WITH_CHAI1" == "1" ]]; then S1_ARGS+=(--emit_chai1_dir "$OUT_DIR/chai1_fastas"); fi
 
-echo "=== [Stage 1] Sequence screening (paired IgBert + ESM-2 650M) ==="
+if [[ "$SKIP_STAGE1" == "1" ]]; then
+  echo "=== [Stage 1 skipped] Emitting Stage-2 inputs directly ==="
+else
+  echo "=== [Stage 1] Sequence screening (paired IgBert + ESM-2 650M) ==="
+fi
 run_cmd "$STAGE1_PY" "${S1_ARGS[@]}"
 
 # ---- Step 2a: Boltz-2.2.1 3D co-folding ----
@@ -105,18 +113,18 @@ B_ARGS=(predict "$OUT_DIR/boltz_yamls" --out_dir "$OUT_DIR/boltz_out" --model bo
         --recycling_steps "$RECYCLES" --sampling_steps "$STEPS" --diffusion_samples "$SAMPLES"
         --max_parallel_samples 1 --num_subsampled_msa "$MSA_SUBSAMPLE" --seed "$SEED"
         --accelerator gpu --devices 1)
-[[ "$USE_MSA_SERVER" == "1" ]] && B_ARGS+=(--use_msa_server)
-[[ "$NO_KERNELS" == "1" ]] && B_ARGS+=(--no_kernels)
+if [[ "$USE_MSA_SERVER" == "1" ]]; then B_ARGS+=(--use_msa_server); fi
+if [[ "$NO_KERNELS" == "1" ]]; then B_ARGS+=(--no_kernels); fi
 
 echo "=== [Stage 2a] Boltz-2.2.1 co-folding ==="
 run_cmd "$BOLTZ_BIN" "${B_ARGS[@]}"
 
-echo "=== [Stage 2a Parse] Extracting strict protein-only ipTM, PAE & physics ==="
+echo "=== [Stage 2a Parse] Extracting strict protein-only ipTM, PAE & contacts ==="
 run_cmd "$STAGE1_PY" src/predict_v3.py \
   --parse_boltz_dir "$OUT_DIR/boltz_out" \
   --out "$OUT_DIR/boltz2_scores.csv"
 
-# ---- Step 2b (Optional): Chai-1 v2 (reusing Boltz-2 MSAs!) + Dual-Model 50/50 rank fusion ----
+# ---- Step 2b (Optional): Chai-1 v2 (reusing Boltz-2 MSAs) + dual-model rank fusion ----
 if [[ "$WITH_CHAI1" == "1" ]]; then
   if [[ -z "$CHAI1_PY" ]]; then
     echo "[ERROR] --with_chai1 set, please export CHAI1_PY=/path/to/venv_chai1/bin/python" >&2
@@ -132,14 +140,23 @@ if [[ "$WITH_CHAI1" == "1" ]]; then
     --recycles "$RECYCLES" --steps "$STEPS" --samples "$SAMPLES" --seed "$SEED"
 
   echo "=== [Fusion] Dual-model 50/50 rank fusion ==="
-  run_cmd "$STAGE1_PY" src/predict_v3.py \
-    --fuse_boltz_csv "$OUT_DIR/boltz2_scores.csv" \
-    --fuse_chai1_csv "$OUT_DIR/chai1_scores.csv" \
-    --out "$OUT_DIR/dual_model_fused.csv"
+  FUSE_ARGS=(src/predict_v3.py
+             --fuse_boltz_csv "$OUT_DIR/boltz2_scores.csv"
+             --fuse_chai1_csv "$OUT_DIR/chai1_scores.csv"
+             --out "$OUT_DIR/dual_model_fused.csv")
+  if [[ -f "$OUT_DIR/stage2_manifest.csv" ]] || [[ "$DRY_RUN" == "1" ]]; then
+    FUSE_ARGS+=(--manifest_csv "$OUT_DIR/stage2_manifest.csv")
+  fi
+  run_cmd "$STAGE1_PY" "${FUSE_ARGS[@]}"
 fi
 
 echo ""
 echo "Pipeline finished. Outputs written to $OUT_DIR/:"
-echo "  - $OUT_DIR/stage1_scores.csv"
+if [[ "$SKIP_STAGE1" == "0" ]]; then
+  echo "  - $OUT_DIR/stage1_scores.csv"
+fi
 echo "  - $OUT_DIR/boltz2_scores.csv"
-[[ "$WITH_CHAI1" == "1" ]] && echo "  - $OUT_DIR/chai1_scores.csv" && echo "  - $OUT_DIR/dual_model_fused.csv"
+if [[ "$WITH_CHAI1" == "1" ]]; then
+  echo "  - $OUT_DIR/chai1_scores.csv"
+  echo "  - $OUT_DIR/dual_model_fused.csv"
+fi

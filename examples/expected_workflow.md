@@ -7,7 +7,7 @@
    python src/predict_v3.py --list_targets
    ```
 
-2. **Run Stage-1 sequence scoring and emit Stage-2 inputs**:
+2. **Run Stage-1 sequence scoring and emit Stage-2 inputs** (writes `runs/demo/stage2_manifest.csv` beside `boltz_yamls/`):
    ```bash
    python src/predict_v3.py \
      --input examples/sample_antibodies.csv \
@@ -17,7 +17,9 @@
      --emit_chai1_dir runs/demo/chai1_fastas \
      --top_k 4 --emit_decoy_gfp
    ```
-   To screen against a custom antigen instead of built-in targets, replace `--targets ...` with `--custom_ag "CHAIN1_SEQ|CHAIN2_SEQ"` (and optionally `--template_cif path/to/apo.cif`).
+   - For **known binders** (conditional epitope localization without Stage-1 filtering), add `--skip_stage1`.
+   - For a **custom antigen**, replace `--targets ...` with `--custom_ag "CHAIN1_SEQ|CHAIN2_SEQ"` (optionally `--template_cif path/to/apo.cif`).
+   - To use experimental few-shot models exported by `src/finetune_fewshot.py`, pass `--custom_dual_dir path/to/custom_ckpts` or `--custom_probe_pkl path/to/target_l2_probe.pkl`.
 
 3. **Run Boltz-2.2.1** (24 GB VRAM settings):
    ```bash
@@ -28,12 +30,12 @@
      --max_parallel_samples 1 --num_subsampled_msa 256 --seed 42
    ```
 
-4. **Parse Boltz-2 outputs** (CPU):
+4. **Parse Boltz-2 outputs** (CPU; strict cross-interface protein-only metrics with `parse_status`):
    ```bash
    python src/predict_v3.py --parse_boltz_dir runs/demo/boltz_out --out runs/demo/boltz2_scores.csv
    ```
 
-5. **(Optional) Run Chai-1 v2 reusing Boltz-2 MSAs and fuse 50/50 ranks**:
+5. **(Optional) Run Chai-1 v2 reusing Boltz-2 MSAs and outer-join fuse 50/50 ranks**:
    ```bash
    python src/run_chai1.py \
      --fasta_dir runs/demo/chai1_fastas \
@@ -43,7 +45,8 @@
    python src/predict_v3.py \
      --fuse_boltz_csv runs/demo/boltz2_scores.csv \
      --fuse_chai1_csv runs/demo/chai1_scores.csv \
+     --manifest_csv runs/demo/stage2_manifest.csv \
      --out runs/demo/dual_model_fused.csv
    ```
 
-Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1`.
+Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1` (add `--skip_stage1` for known binders).

@@ -23,6 +23,13 @@ BAD_PATTERNS = [
 TEXT_EXTS = {".py", ".sh", ".md", ".yml", ".yaml", ".toml", ".txt", ".cff", ".csv", ".json"}
 
 
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache"}
+
+
+def _is_ignored_path(p: Path) -> bool:
+    return any(part in SKIP_DIRS or part.startswith((".venv", "venv")) for part in p.parts)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify repository hygiene, SVG validity, size limits, and checksums.")
     ap.add_argument("--allow-missing-checkpoints", action="store_true")
@@ -32,7 +39,7 @@ def main() -> int:
     # 1. Check no unexpected raster images under results/figures
     rasters = [
         p for p in ROOT.rglob("*")
-        if p.is_file() and ".git" not in p.parts and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
+        if p.is_file() and not _is_ignored_path(p.relative_to(ROOT)) and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
     ]
     if rasters:
         errors.append(f"Found {len(rasters)} raster image(s): {[str(x.relative_to(ROOT)) for x in rasters[:5]]}")
@@ -49,7 +56,7 @@ def main() -> int:
 
     # 3. Check file size margin (< 95 MB)
     for p in ROOT.rglob("*"):
-        if p.is_file() and ".git" not in p.parts:
+        if p.is_file() and not _is_ignored_path(p.relative_to(ROOT)):
             sz = p.stat().st_size
             if sz >= MAX_BYTES:
                 errors.append(f"File exceeds 95 MB limit: {p.relative_to(ROOT)} ({sz / 1e6:.1f} MB)")
@@ -57,7 +64,7 @@ def main() -> int:
     # 4. Scan text files for hardcoded local paths or credentials
     skip_names = {"check_release.py", ".gitignore"}
     for p in ROOT.rglob("*"):
-        if not p.is_file() or ".git" in p.parts or p.name in skip_names:
+        if not p.is_file() or _is_ignored_path(p.relative_to(ROOT)) or p.name in skip_names:
             continue
         if p.suffix.lower() not in TEXT_EXTS or p.name.startswith("freeze_"):
             continue

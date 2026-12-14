@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "AbAgScreen: Two-stage sequence-to-structure antibody-antigen screening and epitope mapping"
 message: "If you use this software or benchmark data, please cite this repository along with the upstream models (ESM-2, IgBert, Boltz-2, Chai-1)."
 type: software
-version: "0.1.0"
+version: "0.2.0"
 date-released: 2026-12-14
 license: MIT
 keywords:

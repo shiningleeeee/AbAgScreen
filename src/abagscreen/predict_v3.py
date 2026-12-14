@@ -53,8 +53,61 @@ DEFAULT_APO_TEMPLATES = {
 
 
 def clean_seq(s: str) -> str:
-    s = re.sub(r"[^A-Za-z]", "", str(s)).upper()
-    return "".join(c if c in AA_ALLOWED else "X" for c in s)
+    if s is None or (isinstance(s, (float, np.floating)) and np.isnan(s)):
+        raise ValueError("Sequence value is missing (None/NaN).")
+    if isinstance(s, bool) or isinstance(s, (int, np.integer)):
+        raise ValueError(f"Expected amino-acid sequence string, got {type(s).__name__}: {s!r}")
+    if pd.isna(s):
+        raise ValueError("Sequence value is missing (NA).")
+    raw = str(s).strip()
+    if not raw:
+        raise ValueError("Sequence value is empty.")
+    cleaned = re.sub(r"[^A-Za-z]", "", raw).upper()
+    if not cleaned:
+        raise ValueError(f"Sequence contains no amino-acid letters after cleaning: {raw!r}")
+    return "".join(c if c in AA_ALLOWED else "X" for c in cleaned)
+
+
+def validate_antibody_dataframe(df: pd.DataFrame, source: str = "input", min_len: int = 10) -> pd.DataFrame:
+    """Validate required vh/vl columns, reject NaN/empty values, preserve IDs, and report non-standard residues."""
+    for col in ("vh", "vl"):
+        if col not in df.columns:
+            raise ValueError(f"Missing required column '{col}' in {source}")
+    out = df.copy()
+    if "name" not in out.columns:
+        out["name"] = [f"ab_{i}" for i in range(len(out))]
+    else:
+        if out["name"].isna().any():
+            bad_rows = out.index[out["name"].isna()].tolist()
+            raise ValueError(f"Missing values in 'name' column of {source} at row(s): {bad_rows[:5]}")
+        out["name"] = out["name"].astype(str).str.strip()
+        if (out["name"] == "").any():
+            bad_rows = out.index[out["name"] == ""].tolist()
+            raise ValueError(f"Empty values in 'name' column of {source} at row(s): {bad_rows[:5]}")
+
+    vh_clean, vl_clean = [], []
+    n_nonstd = 0
+    for idx, row in out.iterrows():
+        rid = row["name"]
+        for col, dst in (("vh", vh_clean), ("vl", vl_clean)):
+            val = row[col]
+            try:
+                seq = clean_seq(val)
+            except ValueError as exc:
+                raise ValueError(f"Invalid sequence in column '{col}' at row {idx} (name='{rid}'): {exc}") from exc
+            if len(seq) < min_len:
+                raise ValueError(
+                    f"Sequence in column '{col}' at row {idx} (name='{rid}') is too short "
+                    f"({len(seq)} aa < {min_len} aa minimum)."
+                )
+            if "X" in seq:
+                n_nonstd += 1
+            dst.append(seq)
+    if n_nonstd:
+        print(f"[WARN] {n_nonstd} sequence(s) in {source} contained non-standard residues mapped to 'X'.")
+    out["vh_c"] = vh_clean
+    out["vl_c"] = vl_clean
+    return out
 
 
 def _extract_ab_key(job_id: str) -> tuple[str, str]:
@@ -63,6 +116,15 @@ def _extract_ab_key(job_id: str) -> tuple[str, str]:
     panel, tag = job_id.split("__", 1)
     ab_key = re.sub(r"^(pos_|neg_|decoy_)", "", tag)
     return panel, ab_key
+
+
+def _split_template_panel(panel: str) -> tuple[str, str]:
+    """Split optional `_notpl` / `_tpl` dual-template suffix into `(base_panel, template_mode)`."""
+    if panel.endswith("_notpl"):
+        return panel[:-6], "notpl"
+    if panel.endswith("_tpl"):
+        return panel[:-4], "tpl"
+    return panel, "default"
 
 
 def _extract_gfp_seq(gfp_cif: Path) -> str:
@@ -78,23 +140,32 @@ NEG_SALT_ATOMS = {"ASP": {"OD1", "OD2"}, "GLU": {"OE1", "OE2"}}
 def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
     """Extract protein-only CDR fraction, <3.5A N/O polar contacts, <=4.0A salt bridges,
     N-X-S/T glycan-sequon collisions (<=5.5A / <=8.5A of Asn ND2), <5A epitope set,
-    protein antigen chain count, and cross-interface protein-only symmetric PAE."""
+    protein antigen chain count, cross-interface protein-only symmetric PAE, and parse_error."""
     import gemmi
+
     cdr_frac, n_polar, ep_set = np.nan, np.nan, set()
     salt_bridges, gly55, gly85 = np.nan, np.nan, np.nan
     n_ag_prot = 0
     min_pae, top10_pae = np.nan, np.nan
+    parse_error: str | None = None
     if not cif_p.exists():
-        return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae
+        return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, f"missing_cif:{cif_p.name}"
     try:
-        m = gemmi.read_structure(str(cif_p))[0]
+        st = gemmi.read_structure(str(cif_p))
+        if len(st) == 0:
+            return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, "cif_empty_model"
+        m = st[0]
         ab_pts, ab_pol, ab_cdr = [], [], []
         ab_pos, ab_neg = [], []
+        ab_chains_found = 0
         for cid, ish in (("A", True), ("B", False)):
             ch = m.find_chain(cid)
             if not ch:
                 continue
             rs = list(ch.get_polymer())
+            if not rs:
+                continue
+            ab_chains_found += 1
             seq = "".join(AA3.get(r.name.upper(), "X") for r in rs)
             cm = annotate_cdr_approx(seq, ish)
             for i, r in enumerate(rs):
@@ -113,11 +184,17 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                     for a in r:
                         if a.name in NEG_SALT_ATOMS[rn]:
                             ab_neg.append((a.pos.x, a.pos.y, a.pos.z))
+        if ab_chains_found < 2:
+            return (
+                cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set,
+                0, min_pae, top10_pae, f"invalid_ab_chains:found={ab_chains_found}",
+            )
         nab = len(ab_pts)
         nag_res = 0
         if nab > 0:
             ab_all = np.vstack(ab_pts)
-            ab_pol_all = np.vstack([p for p in ab_pol if len(p)])
+            ab_pol_valid = [p for p in ab_pol if len(p)]
+            ab_pol_all = np.vstack(ab_pol_valid) if ab_pol_valid else np.empty((0, 3), np.float32)
             ag_near, ag_pol, ag_pos, ag_neg = [], [], [], []
             g55, g85 = 0, 0
             for ch in m:
@@ -159,6 +236,11 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                             for a in r:
                                 if a.name in NEG_SALT_ATOMS[rn]:
                                     ag_neg.append((a.pos.x, a.pos.y, a.pos.z))
+            if n_ag_prot == 0:
+                return (
+                    cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set,
+                    0, min_pae, top10_pae, "missing_ag_protein_chains",
+                )
             gly55, gly85 = g55, g85
             sb = 0
             for p1, p2 in ((ab_pos, ag_neg), (ab_neg, ag_pos)):
@@ -172,28 +254,39 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                 cc, fc = 0, 0
                 for pts, ic in zip(ab_pts, ab_cdr):
                     if ((pts[:, None, :] - agn[None, :, :]) ** 2).sum(-1).min() <= 25.0:
-                        if ic: cc += 1
-                        else: fc += 1
+                        if ic:
+                            cc += 1
+                        else:
+                            fc += 1
                 cdr_frac = cc / max(1, cc + fc)
-                n_polar = int((((ab_pol_all[:, None, :] - np.vstack(ag_pol)[None, :, :]) ** 2).sum(-1) <= 12.25).sum()) if ag_pol else 0
+                n_polar = (
+                    int((((ab_pol_all[:, None, :] - np.vstack(ag_pol)[None, :, :]) ** 2).sum(-1) <= 12.25).sum())
+                    if (ag_pol and len(ab_pol_all)) else 0
+                )
             else:
                 cdr_frac, n_polar = 0.0, 0
             if pae_p.exists() and nag_res > 0:
-                pae = np.load(pae_p)["pae"]
-                end_ag = min(pae.shape[0], nab + nag_res)
-                if end_ag > nab:
-                    sub = 0.5 * (pae[:nab, nab:end_ag] + pae[nab:end_ag, :nab].T)
-                    fl = np.sort(sub.ravel())
-                    min_pae = float(fl[0])
-                    top10_pae = float(fl[:min(10, len(fl))].mean())
-    except Exception:
-        pass
-    return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae
+                try:
+                    pae = np.load(pae_p)["pae"]
+                    end_ag = min(pae.shape[0], nab + nag_res)
+                    if end_ag > nab:
+                        sub = 0.5 * (pae[:nab, nab:end_ag] + pae[nab:end_ag, :nab].T)
+                        fl = np.sort(sub.ravel())
+                        min_pae = float(fl[0])
+                        top10_pae = float(fl[:min(10, len(fl))].mean())
+                except Exception as exc:
+                    parse_error = f"pae_error:{type(exc).__name__}:{exc}"
+    except Exception as exc:
+        parse_error = f"cif_error:{type(exc).__name__}:{exc}"
+        n_ag_prot = 0
+    return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, parse_error
+
 
 def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
                         sticky_mean_thr: float = 0.55, sticky_frac_thr: float = 0.50,
                         nuclear_keywords: tuple[str, ...] = ("EBNA1", "DECOY_GFP")):
     from scipy.stats import rankdata
+
     roots = list(out_dir.glob("boltz_results_*/predictions"))
     pred_root = roots[0] if roots else (out_dir / "predictions")
     if not pred_root.exists():
@@ -203,43 +296,123 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         if not jdir.is_dir():
             continue
         jid = jdir.name
+        panel, ab_key = _extract_ab_key(jid)
+        base_panel, tpl_mode = _split_template_panel(panel)
         confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
         if not confs:
+            rows.append({
+                "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
+                "ab_key": ab_key, "parse_status": "FAILED", "parse_error": "missing_confidence_json",
+                "iptm_agg_mode": "max_over_ab_ag_protein_pairs", "best_model": "",
+                "n_samples": 0, "n_valid_models": 0, "ag_protein_chains": 0, "n_cross_pairs_best": 0,
+                "ab_ag_iptm_best": np.nan, "ab_ag_iptm_top2": np.nan, "ab_ag_iptm_mean": np.nan,
+                "ab_ag_pair_mean": np.nan, "global_iptm_best": np.nan,
+                "n_ge_060": "0/0", "frac_ge_060": np.nan,
+                "min_sym_pae_best": np.nan, "top10_pae_best": np.nan,
+                "complex_ipde": np.nan, "complex_iplddt": np.nan, "vh_vl_iptm": np.nan,
+                "cdr_frac_best": np.nan, "n_polar_35_mean": np.nan,
+                "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
+                "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
+                "pose_jaccard": np.nan,
+            })
             continue
-        panel, ab_key = _extract_ab_key(jid)
         is_nuclear = any(kw.upper() in panel.upper() for kw in nuclear_keywords)
         best_max, best_s = -1.0, None
-        s_max, s_pmean, s_pae, s_t10, s_cdr, s_pol, s_sb, s_g55, s_g85, s_ep = [], [], [], [], [], [], [], [], [], []
+        s_max, s_pmean, s_global = [], [], []
+        s_pae, s_t10, s_cdr, s_pol, s_sb, s_g55, s_g85, s_ep = [], [], [], [], [], [], [], []
+        model_errors: list[str] = []
+        ag_prot_counts: list[int] = []
         for cp in confs:
-            c = json.loads(cp.read_text())
             mid_i = cp.stem.split("_model_")[-1]
-            cf, npol, sb, g55, g85, eps, nag_p, mpae, t10 = _inspect_cif_pae(
+            try:
+                c = json.loads(cp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                model_errors.append(f"m{mid_i}:json_error:{type(exc).__name__}")
+                continue
+            g_iptm = c.get("iptm")
+            if g_iptm is not None:
+                try:
+                    s_global.append(float(g_iptm))
+                except (TypeError, ValueError):
+                    pass
+            cf, npol, sb, g55, g85, eps, nag_p, mpae, t10, perr = _inspect_cif_pae(
                 jdir / f"{jid}_model_{mid_i}.cif",
                 jdir / f"pae_{jid}_model_{mid_i}.npz",
                 check_glycans=(not is_nuclear),
             )
-            pci = c.get("pair_chains_iptm", {})
-            n_tot = len(pci) if pci else 3
-            n_ag_end = (2 + nag_p) if nag_p > 0 else n_tot
-            n_ag_end = min(n_tot, n_ag_end)
+            if perr:
+                model_errors.append(f"m{mid_i}:{perr}")
+            pci = c.get("pair_chains_iptm")
+            if not isinstance(pci, dict) or not pci:
+                model_errors.append(f"m{mid_i}:missing_pair_chains_iptm")
+                continue
+            if nag_p <= 0:
+                model_errors.append(f"m{mid_i}:unverified_ag_protein_chains")
+                continue
+            n_tot = len(pci)
+            if 2 + nag_p > n_tot:
+                model_errors.append(f"m{mid_i}:chain_mapping_mismatch(cif_prot={2 + nag_p},pci={n_tot})")
+                continue
             cross = []
             for abi in (0, 1):
-                row = pci.get(str(abi), {})
-                for agi in range(2, n_ag_end):
-                    vs = [float(x) for x in (row.get(str(agi)), (pci.get(str(agi)) or {}).get(str(abi))) if x is not None]
+                row_d = pci.get(str(abi))
+                if not isinstance(row_d, dict):
+                    continue
+                for agi in range(2, 2 + nag_p):
+                    other_d = pci.get(str(agi))
+                    v1 = row_d.get(str(agi))
+                    v2 = other_d.get(str(abi)) if isinstance(other_d, dict) else None
+                    vs = [float(x) for x in (v1, v2) if x is not None]
                     if vs:
                         cross.append(float(np.mean(vs)))
-            cm = max(cross) if cross else float(c.get("iptm", 0.0))
-            ca = float(np.mean(cross)) if cross else float(c.get("iptm", 0.0))
-            s_max.append(cm); s_pmean.append(ca)
-            s_cdr.append(cf); s_pol.append(npol); s_sb.append(sb)
-            s_g55.append(g55); s_g85.append(g85); s_ep.append(eps)
-            if not np.isnan(mpae): s_pae.append(mpae)
-            if not np.isnan(t10): s_t10.append(t10)
+            if not cross:
+                model_errors.append(f"m{mid_i}:empty_cross_chain_iptm")
+                continue
+            cm = max(cross)
+            ca = float(np.mean(cross))
+            ag_prot_counts.append(nag_p)
+            s_max.append(cm)
+            s_pmean.append(ca)
+            s_cdr.append(cf)
+            s_pol.append(npol)
+            s_sb.append(sb)
+            s_g55.append(g55)
+            s_g85.append(g85)
+            s_ep.append(eps)
+            if not np.isnan(mpae):
+                s_pae.append(mpae)
+            if not np.isnan(t10):
+                s_t10.append(t10)
             if cm > best_max:
                 best_max = cm
-                best_s = (c, mid_i, float((pci.get("0") or {}).get("1", 0.0)), cf, sb, g55, g85)
-        c, midx, hl, cf_best, sb_best, g55_best, g85_best = best_s
+                hl_val = (pci.get("0") or {}).get("1")
+                hl_f = float(hl_val) if hl_val is not None else np.nan
+                best_s = (c, mid_i, hl_f, cf, sb, g55, g85, len(cross))
+
+        n_valid = len(s_max)
+        if n_valid == 0:
+            parse_status = "FAILED"
+            rows.append({
+                "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
+                "ab_key": ab_key, "parse_status": parse_status,
+                "parse_error": "; ".join(model_errors) if model_errors else "no_valid_models",
+                "iptm_agg_mode": "max_over_ab_ag_protein_pairs", "best_model": "",
+                "n_samples": len(confs), "n_valid_models": 0, "ag_protein_chains": 0, "n_cross_pairs_best": 0,
+                "ab_ag_iptm_best": np.nan, "ab_ag_iptm_top2": np.nan, "ab_ag_iptm_mean": np.nan,
+                "ab_ag_pair_mean": np.nan,
+                "global_iptm_best": round(float(max(s_global)), 4) if s_global else np.nan,
+                "n_ge_060": f"0/{len(confs)}", "frac_ge_060": np.nan,
+                "min_sym_pae_best": np.nan, "top10_pae_best": np.nan,
+                "complex_ipde": np.nan, "complex_iplddt": np.nan, "vh_vl_iptm": np.nan,
+                "cdr_frac_best": np.nan, "n_polar_35_mean": np.nan,
+                "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
+                "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
+                "pose_jaccard": np.nan,
+            })
+            continue
+
+        parse_status = "OK" if (n_valid == len(confs) and not model_errors) else "PARTIAL"
+        c, midx, hl, cf_best, sb_best, g55_best, g85_best, n_pairs_best = best_s
         s_sorted = sorted(s_max, reverse=True)
         jacs = []
         for i in range(len(s_ep)):
@@ -250,20 +423,29 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         rows.append({
             "job_id": jid,
             "panel": panel,
+            "base_panel": base_panel,
+            "template_mode": tpl_mode,
             "ab_key": ab_key,
+            "parse_status": parse_status,
+            "parse_error": "; ".join(model_errors),
+            "iptm_agg_mode": "max_over_ab_ag_protein_pairs",
             "best_model": midx,
             "n_samples": len(confs),
+            "n_valid_models": n_valid,
+            "ag_protein_chains": int(max(ag_prot_counts)) if ag_prot_counts else 0,
+            "n_cross_pairs_best": int(n_pairs_best),
             "ab_ag_iptm_best": round(best_max, 4),
             "ab_ag_iptm_top2": round(float(np.mean(s_sorted[:min(2, len(s_sorted))])), 4),
             "ab_ag_iptm_mean": round(float(np.mean(s_max)), 4),
             "ab_ag_pair_mean": round(float(np.mean(s_pmean)), 4),
-            "n_ge_060": f"{n_ge60}/{len(confs)}",
-            "frac_ge_060": round(n_ge60 / max(1, len(confs)), 3),
+            "global_iptm_best": round(float(max(s_global)), 4) if s_global else np.nan,
+            "n_ge_060": f"{n_ge60}/{n_valid}",
+            "frac_ge_060": round(n_ge60 / max(1, n_valid), 3),
             "min_sym_pae_best": round(float(min(s_pae)), 2) if s_pae else np.nan,
             "top10_pae_best": round(float(min(s_t10)), 2) if s_t10 else np.nan,
-            "complex_ipde": round(float(c.get("complex_ipde", c.get("complex_pde", 0.0))), 3),
-            "complex_iplddt": round(float(c.get("complex_iplddt", 0.0)), 4),
-            "vh_vl_iptm": round(hl, 4),
+            "complex_ipde": round(float(c.get("complex_ipde", c.get("complex_pde", np.nan))), 3) if (c.get("complex_ipde") is not None or c.get("complex_pde") is not None) else np.nan,
+            "complex_iplddt": round(float(c.get("complex_iplddt", np.nan)), 4) if c.get("complex_iplddt") is not None else np.nan,
+            "vh_vl_iptm": round(hl, 4) if not np.isnan(hl) else np.nan,
             "cdr_frac_best": round(float(cf_best), 3) if not np.isnan(cf_best) else np.nan,
             "n_polar_35_mean": round(float(np.nanmean(s_pol)), 1) if any(not np.isnan(v) for v in s_pol) else np.nan,
             "salt_bridges_best": int(sb_best) if not np.isnan(sb_best) else np.nan,
@@ -275,7 +457,11 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         })
     df = pd.DataFrame(rows)
     if len(df) == 0:
-        raise RuntimeError(f"No confidence_*.json files found under {pred_root}")
+        raise RuntimeError(f"No job directories found under {pred_root}")
+    n_failed = int((df["parse_status"] == "FAILED").sum())
+    n_partial = int((df["parse_status"] == "PARTIAL").sum())
+    if n_failed or n_partial:
+        print(f"[WARN] Boltz-2 parse issues: {n_failed} FAILED, {n_partial} PARTIAL out of {len(df)} jobs (see parse_status/parse_error).")
 
     decoy_mask = df["panel"].str.upper() == "DECOY_GFP"
     has_decoy = bool(decoy_mask.any())
@@ -307,16 +493,18 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         dec.reset_index().sort_values("ab_ag_iptm_mean", ascending=False).to_csv(decoy_csv, index=False)
         print(f"Detected {len(dec)} GFP decoy baselines -> saved to {decoy_csv}")
 
-    # Auxiliary within-panel zero-tuning physics rank blend (NOT default sort: improves un-templated
-    # GRAND_52 macro AUROC 0.649->0.752 & EBV_gB_tpl 0.688->0.781, but can hurt CHIKV trimer / gB_D34_tri!)
+    # Auxiliary within-panel physics rank blend (opt-in diagnostic column; ab_ag_iptm_best stays default sort)
     df["phys_rank_eq3"] = np.nan
     for pnl, idx in df.groupby("panel").groups.items():
-        idx = list(idx)
-        if len(idx) >= 2 and df.loc[idx, "salt_bridges_best"].notna().all():
-            r_ip = np.round((rankdata(df.loc[idx, "ab_ag_iptm_best"]) - 0.5) / len(idx), 10)
-            r_sb = np.round((rankdata(df.loc[idx, "salt_bridges_best"]) - 0.5) / len(idx), 10)
-            r_gl = np.round((rankdata(-df.loc[idx, "gly_hit_85A_best"].fillna(0)) - 0.5) / len(idx), 10)
-            df.loc[idx, "phys_rank_eq3"] = np.round((r_ip + r_sb + r_gl) / 3.0, 6)
+        valid_idx = [
+            i for i in idx
+            if pd.notna(df.loc[i, "ab_ag_iptm_best"]) and pd.notna(df.loc[i, "salt_bridges_best"])
+        ]
+        if len(valid_idx) >= 2:
+            r_ip = np.round((rankdata(df.loc[valid_idx, "ab_ag_iptm_best"]) - 0.5) / len(valid_idx), 10)
+            r_sb = np.round((rankdata(df.loc[valid_idx, "salt_bridges_best"]) - 0.5) / len(valid_idx), 10)
+            r_gl = np.round((rankdata(-df.loc[valid_idx, "gly_hit_85A_best"].fillna(0)) - 0.5) / len(valid_idx), 10)
+            df.loc[valid_idx, "phys_rank_eq3"] = np.round((r_ip + r_sb + r_gl) / 3.0, 6)
 
     scol = "ab_ag_iptm_best" if sort_by == "auto" else sort_by
     if scol not in df.columns:
@@ -325,7 +513,7 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_csv, index=False)
     print(f"Parsed {len(df)} Boltz-2 target complexes -> {out_csv} (sorted by {scol})")
-    show = ["job_id", "ab_ag_iptm_best", "ab_ag_iptm_top2", "ab_ag_iptm_mean", "n_ge_060",
+    show = ["job_id", "parse_status", "ab_ag_iptm_best", "ab_ag_iptm_top2", "ab_ag_iptm_mean", "n_ge_060",
             "min_sym_pae_best", "cdr_frac_best", "salt_bridges_best", "gly_hit_85A_best", "phys_rank_eq3"]
     if has_decoy:
         show += ["gfp_decoy_iptm_mean", "sticky_ab_flag"]
@@ -334,18 +522,18 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
 
 def embed_esm2(seqs, device="cuda"):
     import torch
-    torch.set_grad_enabled(False)
     from transformers import AutoTokenizer, AutoModel
     uniq = sorted(set(seqs))
     tok = AutoTokenizer.from_pretrained("facebook/esm2_t33_650M_UR50D")
     mod = AutoModel.from_pretrained("facebook/esm2_t33_650M_UR50D", dtype=torch.bfloat16).eval().to(device)
     out = {}
-    for i in range(0, len(uniq), 16):
-        bs = uniq[i:i+16]
-        enc = tok(bs, return_tensors="pt", padding=True, add_special_tokens=True)
-        h = mod(input_ids=enc["input_ids"].to(device), attention_mask=enc["attention_mask"].to(device)).last_hidden_state.to(torch.float16).cpu().numpy()
-        for k, s in enumerate(bs):
-            out[s] = h[k, 1:1+len(s)]
+    with torch.no_grad():
+        for i in range(0, len(uniq), 16):
+            bs = uniq[i:i+16]
+            enc = tok(bs, return_tensors="pt", padding=True, add_special_tokens=True)
+            h = mod(input_ids=enc["input_ids"].to(device), attention_mask=enc["attention_mask"].to(device)).last_hidden_state.to(torch.float16).cpu().numpy()
+            for k, s in enumerate(bs):
+                out[s] = h[k, 1:1+len(s)]
     del mod
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -354,24 +542,24 @@ def embed_esm2(seqs, device="cuda"):
 
 def embed_paired_igbert(pairs, device="cuda"):
     import torch
-    torch.set_grad_enabled(False)
     from transformers import AutoTokenizer, AutoModel
     uniq = sorted(set(pairs))
     tok = AutoTokenizer.from_pretrained("Exscientia/IgBert", do_lower_case=False)
     mod = AutoModel.from_pretrained("Exscientia/IgBert", dtype=torch.bfloat16, add_pooling_layer=False).eval().to(device)
     out = {}
-    for i in range(0, len(uniq), 24):
-        bp = uniq[i:i+24]
-        ht = [" ".join(list(h)) for h, _ in bp]
-        lt = [" ".join(list(l)) for _, l in bp]
-        enc = tok(ht, lt, return_tensors="pt", padding=True, add_special_tokens=True)
-        kw = {"input_ids": enc["input_ids"].to(device), "attention_mask": enc["attention_mask"].to(device)}
-        if "token_type_ids" in enc:
-            kw["token_type_ids"] = enc["token_type_ids"].to(device)
-        h = mod(**kw).last_hidden_state.to(torch.float16).cpu().numpy()
-        for k, (vh, vl) in enumerate(bp):
-            lh, ll = len(vh), len(vl)
-            out[(vh, vl)] = (h[k, 1:1+lh], h[k, 2+lh:2+lh+ll])
+    with torch.no_grad():
+        for i in range(0, len(uniq), 24):
+            bp = uniq[i:i+24]
+            ht = [" ".join(list(h)) for h, _ in bp]
+            lt = [" ".join(list(l)) for _, l in bp]
+            enc = tok(ht, lt, return_tensors="pt", padding=True, add_special_tokens=True)
+            kw = {"input_ids": enc["input_ids"].to(device), "attention_mask": enc["attention_mask"].to(device)}
+            if "token_type_ids" in enc:
+                kw["token_type_ids"] = enc["token_type_ids"].to(device)
+            h = mod(**kw).last_hidden_state.to(torch.float16).cpu().numpy()
+            for k, (vh, vl) in enumerate(bp):
+                lh, ll = len(vh), len(vl)
+                out[(vh, vl)] = (h[k, 1:1+lh], h[k, 2+lh:2+lh+ll])
     del mod
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -483,48 +671,284 @@ def write_chai1_fasta(path: Path, vh: str, vl: str, ag_str: str) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def load_custom_dual_checkpoints(
+    custom_dir: Path,
+    device: str = "cpu",
+    expected_d_ab: int = 9216,
+    expected_d_ag: int = 1280,
+):
+    """Load and strictly validate custom few-shot CDRDualEncoderV3 `.pt` checkpoints.
+
+    Never falls back to default pretrained weights if missing or incompatible.
+    """
+    cdir = Path(custom_dir)
+    if not cdir.exists() or not cdir.is_dir():
+        raise FileNotFoundError(f"Custom dual checkpoint directory not found: {cdir}")
+    ckpts = sorted(cdir.glob("custom_*_dual_seed*.pt"))
+    if not ckpts:
+        ckpts = sorted(cdir.glob("*.pt"))
+    if not ckpts:
+        raise FileNotFoundError(f"No .pt checkpoints found in custom directory: {cdir}")
+
+    import torch
+    try:
+        from .models_v3 import CDRDualEncoderV3
+    except ImportError:
+        from models_v3 import CDRDualEncoderV3
+
+    mods = []
+    for p in ckpts:
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        if not isinstance(ck, dict) or "state_dict" not in ck or "d_ab" not in ck or "d_ag" not in ck:
+            raise ValueError(f"Incompatible checkpoint schema in {p}: missing state_dict/d_ab/d_ag.")
+        if ck.get("model_class") not in (None, "CDRDualEncoderV3"):
+            raise ValueError(f"Incompatible model_class={ck.get('model_class')!r} in {p}; expected CDRDualEncoderV3.")
+        if ck.get("feature_spec") not in (None, "paired_igbert_esm2_v3"):
+            raise ValueError(
+                f"Incompatible feature_spec={ck.get('feature_spec')!r} in {p}; expected 'paired_igbert_esm2_v3'."
+            )
+        if int(ck["d_ab"]) != expected_d_ab or int(ck["d_ag"]) != expected_d_ag:
+            raise ValueError(
+                f"Incompatible feature dimensions in {p}: got (d_ab={ck['d_ab']}, d_ag={ck['d_ag']}), "
+                f"expected ({expected_d_ab}, {expected_d_ag})."
+            )
+        m = CDRDualEncoderV3(
+            int(ck["d_ab"]), int(ck["d_ag"]), hidden=int(ck.get("hidden", 320)), dropout=0.45
+        ).to(device)
+        m.load_state_dict(ck["state_dict"], strict=True)
+        mods.append(m.eval())
+    return mods
+
+
+def load_custom_probe_pkl(probe_path: Path, expected_d_ab: int = 9216) -> dict:
+    """Load and strictly validate a few-shot L2 linear probe `.pkl` bundle."""
+    import pickle
+
+    pp = Path(probe_path)
+    if not pp.exists() or not pp.is_file():
+        raise FileNotFoundError(f"Custom probe file not found: {pp}")
+    with open(pp, "rb") as fh:
+        bundle = pickle.load(fh)
+    if not isinstance(bundle, dict) or "model" not in bundle or not hasattr(bundle["model"], "predict_proba"):
+        raise ValueError(f"Incompatible probe bundle in {pp}: expected dict with sklearn 'model' supporting predict_proba.")
+    if bundle.get("model_type") not in (None, "l2_linear_probe"):
+        raise ValueError(f"Incompatible model_type={bundle.get('model_type')!r} in {pp}; expected 'l2_linear_probe'.")
+    if bundle.get("feature_spec") not in (None, "paired_igbert_esm2_v3"):
+        raise ValueError(
+            f"Incompatible feature_spec={bundle.get('feature_spec')!r} in {pp}; expected 'paired_igbert_esm2_v3'."
+        )
+    if "d_ab" in bundle and int(bundle["d_ab"]) != expected_d_ab:
+        raise ValueError(f"Incompatible d_ab={bundle['d_ab']} in {pp}; expected {expected_d_ab}.")
+    return bundle
+
+
+def score_custom_probe(probe_bundle: dict, ab_vecs: np.ndarray) -> np.ndarray:
+    """Apply L2 normalization matching finetune_fewshot.py and return positive probabilities."""
+    X = np.asarray(ab_vecs, dtype=np.float32)
+    if X.ndim == 1:
+        X = X[None, :]
+    expected = probe_bundle.get("d_ab")
+    if expected is not None and X.shape[1] != int(expected):
+        raise ValueError(f"Probe expected {expected} antibody features, got {X.shape[1]}.")
+    Xn = X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
+    probs = probe_bundle["model"].predict_proba(Xn)[:, 1]
+    return np.asarray(probs, dtype=np.float64)
+
+
+def _check_unique_keys(df: pd.DataFrame, keys: list[str], label: str) -> None:
+    dups = df[df.duplicated(subset=keys, keep=False)]
+    if len(dups) > 0:
+        sample = dups[keys].head(5).to_dict("records")
+        raise ValueError(f"Duplicate join keys {keys} in {label} ({len(dups)} rows), examples: {sample}")
+
+
 def fuse_dual_model_scores(
     boltz_csv: Path, chai1_csv: Path, out_csv: Path,
     sort_by: str = "auto", b2_high_thr: float = 0.60, c1_high_thr: float = 0.25,
+    manifest_csv: Path | None = None,
 ) -> pd.DataFrame:
-    """Zero-tuning exact-tie-safe 50/50 rank fusion of Boltz-2.2.1 and Chai-1 v2 scores."""
+    """Outer-join dual-model 50/50 rank fusion of Boltz-2.2.1 and Chai-1 v2 scores.
+
+    Preserves all candidates (including single-model and failed rows), checks key uniqueness,
+    aligns `--dual_template_mode` (`_notpl`/`_tpl`) Boltz-2 runs against untemplated Chai-1 runs,
+    computes strict dual-fusion columns ONLY on `BOTH_OK` rows, and records explicit single-model
+    fallback scores separately in `fallback_rank_score` / `score_source`.
+    """
     b2, c1 = pd.read_csv(boltz_csv), pd.read_csv(chai1_csv)
     b2_best = "ab_ag_iptm_best" if "ab_ag_iptm_best" in b2.columns else "iptm_best"
     b2_mean = "ab_ag_iptm_mean" if "ab_ag_iptm_mean" in b2.columns else "iptm_mean"
     b2_pae = "min_sym_pae_best" if "min_sym_pae_best" in b2.columns else ("min_pae_best" if "min_pae_best" in b2.columns else None)
     if b2_best not in b2.columns or "c1_iptm_best" not in c1.columns:
         raise ValueError("Need Boltz-2 `ab_ag_iptm_best`/`iptm_best` and Chai-1 `c1_iptm_best`.")
-    if {"panel", "ab_key"}.issubset(b2.columns) and {"panel", "ab_key"}.issubset(c1.columns):
-        jcols = ["panel", "ab_key"]
-    elif "job_id" in b2.columns and "job_id" in c1.columns:
-        jcols = ["job_id"]
+
+    # Normalize panel / ab_key / base_panel columns cleanly
+    for df_, lbl in ((b2, "boltz_csv"), (c1, "chai1_csv")):
+        if not {"panel", "ab_key"}.issubset(df_.columns):
+            if "job_id" in df_.columns:
+                parsed = df_["job_id"].astype(str).map(_extract_ab_key)
+                df_["panel"] = [p for p, _ in parsed]
+                df_["ab_key"] = [a for _, a in parsed]
+            else:
+                raise ValueError(f"Need (panel, ab_key) or job_id columns in {lbl}.")
+        df_["panel"] = df_["panel"].astype(str)
+        df_["ab_key"] = df_["ab_key"].astype(str)
+        bp_tm = df_["panel"].map(_split_template_panel)
+        if "base_panel" not in df_.columns:
+            df_["base_panel"] = [bp for bp, _ in bp_tm]
+        if "template_mode" not in df_.columns:
+            df_["template_mode"] = [tm for _, tm in bp_tm]
+
+    _check_unique_keys(b2, ["panel", "ab_key"], "boltz_csv")
+    _check_unique_keys(c1, ["panel", "ab_key"], "chai1_csv")
+
+    c1_val_cols = [c for c in c1.columns if c.startswith("c1_")]
+
+    # Detect dual-template mode: Boltz-2 has `_notpl`/`_tpl` suffixes while Chai-1 uses base target panel
+    b2_panels = set(b2["panel"])
+    c1_panels = set(c1["panel"])
+    b2_has_tpl_suffix = any(tm in ("notpl", "tpl") for tm in b2["template_mode"])
+    c1_matches_base = bool(set(b2["base_panel"]) & c1_panels) and not bool(b2_panels & c1_panels)
+    use_base_panel_join = b2_has_tpl_suffix and c1_matches_base
+
+    if manifest_csv is not None:
+        mf = pd.read_csv(manifest_csv)
+        if not {"panel", "ab_key"}.issubset(mf.columns):
+            raise ValueError(f"manifest_csv {manifest_csv} must contain 'panel' and 'ab_key' columns.")
+        mf["panel"] = mf["panel"].astype(str)
+        mf["ab_key"] = mf["ab_key"].astype(str)
+        _check_unique_keys(mf, ["panel", "ab_key"], "manifest_csv")
+        bp_tm = mf["panel"].map(_split_template_panel)
+        if "base_panel" not in mf.columns:
+            mf["base_panel"] = [bp for bp, _ in bp_tm]
+        if "template_mode" not in mf.columns:
+            mf["template_mode"] = [tm for _, tm in bp_tm]
+        b2_drop = [c for c in ("base_panel", "template_mode") if c in b2.columns and c in mf.columns]
+        m = mf.merge(b2.drop(columns=b2_drop), on=["panel", "ab_key"], how="outer")
+        if not use_base_panel_join and any(tm in ("notpl", "tpl") for tm in m["template_mode"].dropna()):
+            if bool(set(m["base_panel"].dropna()) & c1_panels) and not bool(set(m["panel"].dropna()) & c1_panels):
+                use_base_panel_join = True
     else:
-        raise ValueError("Need shared (panel, ab_key) or job_id columns to align CSVs.")
-    c1_keep = [c for c in c1.columns if c in jcols or c.startswith("c1_")]
-    m = b2.merge(c1[c1_keep], on=jcols, how="inner").reset_index(drop=True)
+        m = b2.copy()
+
+    # Fill base_panel/template_mode for any outer rows
+    bp_tm_m = m["panel"].astype(str).map(_split_template_panel)
+    m["base_panel"] = [bp for bp, _ in bp_tm_m]
+    m["template_mode"] = [tm for _, tm in bp_tm_m]
+
+    if use_base_panel_join:
+        _check_unique_keys(c1, ["base_panel", "ab_key"], "chai1_csv (base_panel)")
+        c1_sub = c1[["base_panel", "ab_key"] + c1_val_cols].copy()
+        m = m.merge(c1_sub, on=["base_panel", "ab_key"], how="outer")
+        # For C1_ONLY rows absent from Boltz-2/manifest, restore panel from base_panel
+        missing_p = m["panel"].isna()
+        m.loc[missing_p, "panel"] = m.loc[missing_p, "base_panel"]
+        m.loc[missing_p, "template_mode"] = "default"
+    else:
+        c1_sub = c1[["panel", "ab_key"] + c1_val_cols].copy()
+        m = m.merge(c1_sub, on=["panel", "ab_key"], how="outer")
+        bp_tm_m = m["panel"].astype(str).map(_split_template_panel)
+        m["base_panel"] = [bp for bp, _ in bp_tm_m]
+        m["template_mode"] = [tm for _, tm in bp_tm_m]
+
+    m = m.reset_index(drop=True)
     if len(m) == 0:
-        raise RuntimeError(f"Zero overlapping rows between {boltz_csv} and {chai1_csv} on {jcols}.")
-    if "panel" not in m.columns:
-        m["panel"] = "default"
-    m["dual_raw_iptm_50_50"] = np.round(0.5 * (m[b2_best] + m["c1_iptm_best"]), 4)
-    m["dual_pooled_rank_50_50"] = np.round(0.5 * (_norm_rank_exact(m[b2_best]) + _norm_rank_exact(m["c1_iptm_best"])), 8)
-    m["dual_panel_rank_50_50"] = np.round(0.5 * (_panel_rank_exact(m, b2_best) + _panel_rank_exact(m, "c1_iptm_best")), 8)
+        raise RuntimeError(f"No rows found after merging {boltz_csv} and {chai1_csv}.")
+
+    b2_ok = m[b2_best].notna()
+    c1_ok = m["c1_iptm_best"].notna()
+    both_ok = b2_ok & c1_ok
+    m["fusion_status"] = np.where(
+        both_ok, "BOTH_OK",
+        np.where(b2_ok, "B2_ONLY", np.where(c1_ok, "C1_ONLY", "BOTH_FAILED")),
+    )
+
+    for col in ("dual_raw_iptm_50_50", "dual_pooled_rank_50_50", "dual_panel_rank_50_50"):
+        m[col] = np.nan
     if b2_mean in m.columns and "c1_iptm_mean" in m.columns:
-        m["dual_panel_rank_mean_50_50"] = np.round(0.5 * (_panel_rank_exact(m, b2_mean) + _panel_rank_exact(m, "c1_iptm_mean")), 8)
+        m["dual_panel_rank_mean_50_50"] = np.nan
     if b2_pae and "c1_min_pae_best" in m.columns:
-        m["dual_panel_rank_pae_50_50"] = np.round(0.5 * (_panel_rank_exact(m, b2_pae, -1.0) + _panel_rank_exact(m, "c1_min_pae_best", -1.0)), 8)
-    m["agreement_flag"] = [
-        "BOTH_HIGH" if (b >= b2_high_thr and c >= c1_high_thr) else (
-            "B2_ONLY_CHECK" if b >= b2_high_thr else ("C1_ONLY_CHECK" if c >= c1_high_thr else "BOTH_LOW")
+        m["dual_panel_rank_pae_50_50"] = np.nan
+
+    # Compute strict dual-model fusion columns ONLY on BOTH_OK rows
+    if both_ok.any():
+        sub = m.loc[both_ok].copy()
+        m.loc[both_ok, "dual_raw_iptm_50_50"] = np.round(0.5 * (sub[b2_best] + sub["c1_iptm_best"]), 4)
+        m.loc[both_ok, "dual_pooled_rank_50_50"] = np.round(
+            0.5 * (_norm_rank_exact(sub[b2_best]) + _norm_rank_exact(sub["c1_iptm_best"])), 8
         )
-        for b, c in zip(m[b2_best], m["c1_iptm_best"])
-    ]
+        m.loc[both_ok, "dual_panel_rank_50_50"] = np.round(
+            0.5 * (_panel_rank_exact(sub, b2_best) + _panel_rank_exact(sub, "c1_iptm_best")), 8
+        )
+        if b2_mean in m.columns and "c1_iptm_mean" in m.columns:
+            both_mean = both_ok & m[b2_mean].notna() & m["c1_iptm_mean"].notna()
+            if both_mean.any():
+                sub_m = m.loc[both_mean]
+                m.loc[both_mean, "dual_panel_rank_mean_50_50"] = np.round(
+                    0.5 * (_panel_rank_exact(sub_m, b2_mean) + _panel_rank_exact(sub_m, "c1_iptm_mean")), 8
+                )
+        if b2_pae and "c1_min_pae_best" in m.columns:
+            both_pae = both_ok & m[b2_pae].notna() & m["c1_min_pae_best"].notna()
+            if both_pae.any():
+                sub_p = m.loc[both_pae]
+                m.loc[both_pae, "dual_panel_rank_pae_50_50"] = np.round(
+                    0.5 * (_panel_rank_exact(sub_p, b2_pae, -1.0) + _panel_rank_exact(sub_p, "c1_min_pae_best", -1.0)), 8
+                )
+
+    # Explicit single-model fallback ranking column (never mixed into dual_panel_rank_50_50)
+    m["fallback_rank_score"] = m["dual_panel_rank_50_50"].copy()
+    m["score_source"] = np.where(both_ok, "dual_panel_rank_50_50", "none")
+    b2_only_mask = m["fusion_status"] == "B2_ONLY"
+    c1_only_mask = m["fusion_status"] == "C1_ONLY"
+    if b2_only_mask.any():
+        b2_valid = m.loc[b2_ok]
+        b2_ranks = pd.Series(_panel_rank_exact(b2_valid, b2_best), index=b2_valid.index)
+        m.loc[b2_only_mask, "fallback_rank_score"] = np.round(b2_ranks.loc[b2_only_mask], 8)
+        m.loc[b2_only_mask, "score_source"] = "b2_only_panel_rank"
+    if c1_only_mask.any():
+        c1_valid = m.loc[c1_ok]
+        c1_ranks = pd.Series(_panel_rank_exact(c1_valid, "c1_iptm_best"), index=c1_valid.index)
+        m.loc[c1_only_mask, "fallback_rank_score"] = np.round(c1_ranks.loc[c1_only_mask], 8)
+        m.loc[c1_only_mask, "score_source"] = "c1_only_panel_rank"
+
+    ag_flags = []
+    for st, b, c in zip(m["fusion_status"], m[b2_best], m["c1_iptm_best"]):
+        if st == "B2_ONLY":
+            ag_flags.append("SINGLE_MODEL_B2")
+        elif st == "C1_ONLY":
+            ag_flags.append("SINGLE_MODEL_C1")
+        elif st == "BOTH_FAILED":
+            ag_flags.append("FAILED")
+        elif b >= b2_high_thr and c >= c1_high_thr:
+            ag_flags.append("BOTH_HIGH")
+        elif b >= b2_high_thr:
+            ag_flags.append("B2_ONLY_CHECK")
+        elif c >= c1_high_thr:
+            ag_flags.append("C1_ONLY_CHECK")
+        else:
+            ag_flags.append("BOTH_LOW")
+    m["agreement_flag"] = ag_flags
+
     scol = "dual_panel_rank_50_50" if (sort_by == "auto" or sort_by not in m.columns) else sort_by
     m = m.sort_values(scol, ascending=False, na_position="last").reset_index(drop=True)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     m.to_csv(out_csv, index=False)
-    print(f"Fused {len(m)} complexes (Boltz-2 + Chai-1) -> {out_csv} (sorted by {scol})")
-    show = [c for c in ["panel", "ab_key", b2_best, "c1_iptm_best", "dual_panel_rank_50_50", "dual_pooled_rank_50_50", "agreement_flag", "sticky_ab_flag"] if c in m.columns]
+
+    n_tot = len(m)
+    n_both = int((m["fusion_status"] == "BOTH_OK").sum())
+    n_b2 = int((m["fusion_status"] == "B2_ONLY").sum())
+    n_c1 = int((m["fusion_status"] == "C1_ONLY").sum())
+    n_fail = int((m["fusion_status"] == "BOTH_FAILED").sum())
+    cov = 100.0 * n_both / max(1, n_tot)
+    print(
+        f"Dual-model fusion -> {out_csv} (sorted by {scol}) | "
+        f"total={n_tot}, BOTH_OK={n_both} ({cov:.1f}%), B2_ONLY={n_b2}, C1_ONLY={n_c1}, BOTH_FAILED={n_fail}"
+    )
+    show = [
+        c for c in [
+            "panel", "ab_key", "fusion_status", b2_best, "c1_iptm_best",
+            "dual_panel_rank_50_50", "fallback_rank_score", "score_source", "agreement_flag", "sticky_ab_flag",
+        ] if c in m.columns
+    ]
     print(m[show].head(20).to_string(index=False))
     return m
 
@@ -539,6 +963,12 @@ def main():
     ap.add_argument("--custom_ag", default=None, help="Custom antigen sequence (use '|' between chains)")
     ap.add_argument("--use_prod", action="store_true",
                     help="Use replay-adapted v3_prod_dual_seed*.pt (prefer default zero-shot for EBNA1/gB)")
+    ap.add_argument("--custom_dual_dir", default=None,
+                    help="Directory containing custom few-shot CDRDualEncoderV3 .pt checkpoints from finetune_fewshot.py")
+    ap.add_argument("--custom_probe_pkl", default=None,
+                    help="Path to a few-shot L2 linear probe .pkl exported by finetune_fewshot.py")
+    ap.add_argument("--skip_stage1", action="store_true",
+                    help="Skip Stage-1 sequence scoring (e.g., for known binders) and directly emit Stage-2 inputs")
     ap.add_argument("--w_msmc", type=float, default=0.45)
     ap.add_argument("--out", default="results/stage1_v3_scores.csv")
     ap.add_argument("--emit_boltz_dir", default=None, help="Emit Boltz-2 YAMLs for top-K Stage-1 hits per target")
@@ -560,6 +990,8 @@ def main():
                     help="Parse Boltz-2 output directory into strict Ab<->Ag ipTM + pAE + contact CSV")
     ap.add_argument("--fuse_boltz_csv", default=None, help="Boltz-2 parsed CSV for dual-model 50/50 rank fusion")
     ap.add_argument("--fuse_chai1_csv", default=None, help="Chai-1 CSV (from run_chai1.py) for dual-model rank fusion")
+    ap.add_argument("--manifest_csv", default=None,
+                    help="Optional Stage-2 manifest CSV to preserve BOTH_FAILED candidates during dual-model fusion")
     ap.add_argument("--b2_high_thr", type=float, default=0.60)
     ap.add_argument("--c1_high_thr", type=float, default=0.25)
     ap.add_argument("--sort_by", default="auto",
@@ -577,8 +1009,11 @@ def main():
     if args.fuse_boltz_csv or args.fuse_chai1_csv:
         if not (args.fuse_boltz_csv and args.fuse_chai1_csv):
             raise ValueError("Provide BOTH --fuse_boltz_csv and --fuse_chai1_csv.")
-        fuse_dual_model_scores(Path(args.fuse_boltz_csv), Path(args.fuse_chai1_csv), Path(args.out),
-                               sort_by=args.sort_by, b2_high_thr=args.b2_high_thr, c1_high_thr=args.c1_high_thr)
+        fuse_dual_model_scores(
+            Path(args.fuse_boltz_csv), Path(args.fuse_chai1_csv), Path(args.out),
+            sort_by=args.sort_by, b2_high_thr=args.b2_high_thr, c1_high_thr=args.c1_high_thr,
+            manifest_csv=Path(args.manifest_csv) if args.manifest_csv else None,
+        )
         return
     if args.parse_boltz_dir:
         parse_boltz_outputs(
@@ -588,151 +1023,186 @@ def main():
         return
     if not args.input:
         raise ValueError("Provide --input CSV or --parse_boltz_dir DIR.")
+    if args.use_prod and args.custom_dual_dir:
+        raise ValueError("Specify either --use_prod or --custom_dual_dir, not both.")
 
-    import torch
-    try:
-        from .models_v3 import MultiSAAIMCv3, CDRDualEncoderV3
-    except ImportError:
-        from models_v3 import MultiSAAIMCv3, CDRDualEncoderV3
-    torch.set_grad_enabled(False)
-    if args.device == "auto":
-        args.device = "cuda" if torch.cuda.is_available() else "cpu"
-    df = pd.read_csv(args.input)
-    if "name" not in df.columns:
-        df["name"] = [f"ab_{i}" for i in range(len(df))]
-    df["vh_c"] = df["vh"].map(clean_seq)
-    df["vl_c"] = df["vl"].map(clean_seq)
+    df = validate_antibody_dataframe(pd.read_csv(args.input), source=str(args.input))
+    ref_d = json.loads(Path(args.ref_json).read_text(encoding="utf-8"))
+    if args.custom_ag:
+        tmap = {"custom_ag": "|".join(clean_seq(c) for c in args.custom_ag.split("|") if str(c).strip())}
+    else:
+        missing_t = [k for k in args.targets if k not in ref_d]
+        if missing_t:
+            raise KeyError(f"Unknown target key(s): {missing_t}. Run --list_targets to see built-in keys.")
+        tmap = {k: ref_d[k] for k in args.targets}
 
-    ref_d = json.loads(Path(args.ref_json).read_text())
-    tmap = (
-        {"custom_ag": "|".join(clean_seq(c) for c in args.custom_ag.split("|") if clean_seq(c))}
-        if args.custom_ag else {k: ref_d[k] for k in args.targets}
-    )
+    if args.skip_stage1:
+        if not (args.emit_boltz_dir or args.emit_chai1_dir):
+            raise ValueError("--skip_stage1 requires --emit_boltz_dir and/or --emit_chai1_dir.")
+        out_df = pd.DataFrame({"name": df["name"], "vh": df["vh_c"], "vl": df["vl_c"]})
+        rank_cols = {tk: None for tk in tmap}
+        print(f"Skipping Stage-1 sequence scoring (--skip_stage1); preparing Stage-2 inputs for {len(out_df)} candidate(s).")
+    else:
+        import torch
+        try:
+            from .models_v3 import MultiSAAIMCv3, CDRDualEncoderV3
+        except ImportError:
+            from models_v3 import MultiSAAIMCv3, CDRDualEncoderV3
+        torch.set_grad_enabled(False)
+        if args.device == "auto":
+            args.device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    pairs = list(zip(df["vh_c"], df["vl_c"]))
-    ag_chains = [c for s in tmap.values() for c in s.split("|")]
-    print(f"Stage-1 v3 embedding {len(df)} antibodies (TRUE paired IgBert + ESM-2 650M) & {len(set(ag_chains))} unique antigen chains...")
-    esm = embed_esm2(df["vh_c"].tolist() + df["vl_c"].tolist() + ag_chains, args.device)
-    igb = embed_paired_igbert(pairs, args.device)
+        probe_bundle = load_custom_probe_pkl(Path(args.custom_probe_pkl)) if args.custom_probe_pkl else None
+        pairs = list(zip(df["vh_c"], df["vl_c"]))
+        ag_chains = [c for s in tmap.values() for c in s.split("|")]
+        print(f"Stage-1 embedding {len(df)} antibodies (paired IgBert + ESM-2 650M) & {len(set(ag_chains))} unique antigen chains...")
+        esm = embed_esm2(df["vh_c"].tolist() + df["vl_c"].tolist() + ag_chains, args.device)
+        igb = embed_paired_igbert(pairs, args.device)
 
-    ms_ckpts = sorted(Path(args.checkpoint_dir).glob("v3_msmc_fam_full_seed*.pt"))
-    du_glob = "v3_prod_dual_seed*.pt" if args.use_prod else "v3_dual_cdr_exp_seed*.pt"
-    du_ckpts = sorted(Path(args.checkpoint_dir).glob(du_glob))
-    if not ms_ckpts or not du_ckpts:
-        raise FileNotFoundError(f"Missing checkpoints: msmc={len(ms_ckpts)}, dual({du_glob})={len(du_ckpts)}")
+        ms_ckpts = sorted(Path(args.checkpoint_dir).glob("v3_msmc_fam_full_seed*.pt"))
+        if not ms_ckpts:
+            raise FileNotFoundError(f"Missing MultiSAAI-MC checkpoints in {args.checkpoint_dir}")
+        ms_models = []
+        for p in ms_ckpts:
+            ck = torch.load(p, map_location="cpu", weights_only=False)
+            cfg = ck["config"]
+            m = MultiSAAIMCv3(cfg["d_ab_in"], cfg["d_ag_in"], cfg["d_model"], cfg["d_k"], cfg["n_glimpses"], cfg["dropout"]).to(args.device)
+            m.load_state_dict(ck["state_dict"])
+            ms_models.append(m.eval())
 
-    ms_models = []
-    for p in ms_ckpts:
-        ck = torch.load(p, map_location="cpu", weights_only=False)
-        cfg = ck["config"]
-        m = MultiSAAIMCv3(cfg["d_ab_in"], cfg["d_ag_in"], cfg["d_model"], cfg["d_k"], cfg["n_glimpses"], cfg["dropout"]).to(args.device)
-        m.load_state_dict(ck["state_dict"])
-        ms_models.append(m.eval())
-    du_models = []
-    for p in du_ckpts:
-        ck = torch.load(p, map_location="cpu", weights_only=False)
-        m = CDRDualEncoderV3(ck["d_ab"], ck["d_ag"], hidden=320, dropout=0.45).to(args.device)
-        m.load_state_dict(ck["state_dict"])
-        du_models.append(m.eval())
+        if args.custom_dual_dir:
+            du_models = load_custom_dual_checkpoints(Path(args.custom_dual_dir), device=args.device)
+            mode_tag = f"CUSTOM_DUAL({Path(args.custom_dual_dir).name})"
+        else:
+            du_glob = "v3_prod_dual_seed*.pt" if args.use_prod else "v3_dual_cdr_exp_seed*.pt"
+            du_ckpts = sorted(Path(args.checkpoint_dir).glob(du_glob))
+            if not du_ckpts:
+                raise FileNotFoundError(f"Missing checkpoints matching {du_glob} in {args.checkpoint_dir}")
+            du_models = []
+            for p in du_ckpts:
+                ck = torch.load(p, map_location="cpu", weights_only=False)
+                m = CDRDualEncoderV3(ck["d_ab"], ck["d_ag"], hidden=ck.get("hidden", 320), dropout=0.45).to(args.device)
+                m.load_state_dict(ck["state_dict"])
+                du_models.append(m.eval())
+            mode_tag = "PROD_REPLAY(+46 EBV/CHIKV)" if args.use_prod else "ZERO_SHOT_STRICT"
 
-    if args.use_prod and any(t.startswith(("EBV_EBNA1", "EBV_gB")) for t in tmap):
-        print("  [NOTE] For tiny-N targets (EBNA1 n=2, gB n=4), also compare zero-shot (omit --use_prod) to avoid small-N clone bias.")
-    mode_tag = "PROD_REPLAY(+46 EBV/CHIKV)" if args.use_prod else "ZERO_SHOT_STRICT"
-    print(f"Loaded Hybrid Ensemble [{mode_tag}]: {len(ms_models)}x MultiSAAI-MC v3 (w={args.w_msmc}) + {len(du_models)}x CDR-DualEncoder v3 (w={1-args.w_msmc:.2f})")
+        if args.use_prod and any(t.startswith(("EBV_EBNA1", "EBV_gB")) for t in tmap):
+            print("  [NOTE] For small-N targets (EBNA1, gB), also compare zero-shot (omit --use_prod).")
+        print(f"Loaded Stage-1 ensemble [{mode_tag}]: {len(ms_models)}x MultiSAAI-MC v3 (w={args.w_msmc}) + {len(du_models)}x CDR-DualEncoder v3 (w={1-args.w_msmc:.2f})")
 
-    def cdr_mean(arr, seq, is_h):
-        c = annotate_cdr_approx(seq, is_h)
-        w = 1.5*c[:,0] + 1.5*c[:,1] + 3.0*c[:,2]
-        af = arr.astype(np.float32)
-        return (af * w[:,None]).sum(0)/w.sum() if w.sum() > 0 else af.mean(0)
+        def cdr_mean(arr, seq, is_h):
+            c = annotate_cdr_approx(seq, is_h)
+            w = 1.5*c[:,0] + 1.5*c[:,1] + 3.0*c[:,2]
+            af = arr.astype(np.float32)
+            return (af * w[:,None]).sum(0)/w.sum() if w.sum() > 0 else af.mean(0)
 
-    # Deduplicate homooligomer sequences during Stage-1 sequence scoring (3 identical copies -> 1 copy for sequence model!)
-    ag_pack = {}
-    for tk, astr in tmap.items():
-        chs_raw = astr.split("|")
-        chs = [chs_raw[0]] if (len(chs_raw) > 1 and len(set(chs_raw)) == 1) else chs_raw
-        tot = sum(len(c) for c in chs) + CHAIN_GAP * max(0, len(chs) - 1)
-        at = np.zeros((1, tot, 1280 + 30), np.float32)
-        am = np.zeros((1, tot), bool)
-        asub = np.zeros((1, tot), np.int64)
-        cur = 0
-        for ci, cs in enumerate(chs):
-            L = len(cs)
-            at[0, cur:cur+L, :1280] = esm[cs]
-            at[0, cur:cur+L, 1280:] = compute_antigen_chain_bio(cs)
-            am[0, cur:cur+L] = True
-            asub[0, cur:cur+L] = 0 if len(chs) == 1 else min(ci + 1, 3)
-            cur += L + CHAIN_GAP
-        ws = np.array([len(c) for c in chs], np.float32)
-        ag_m = (np.stack([esm[c].astype(np.float32).mean(0) for c in chs]) * ws[:,None]).sum(0) / ws.sum()
-        ag_pack[tk] = (
-            torch.from_numpy(at).to(args.device),
-            torch.from_numpy(am).to(args.device),
-            torch.from_numpy(asub).to(args.device),
-            torch.from_numpy(ag_m[None]).to(args.device),
-        )
+        ag_pack = {}
+        for tk, astr in tmap.items():
+            chs_raw = astr.split("|")
+            chs = [chs_raw[0]] if (len(chs_raw) > 1 and len(set(chs_raw)) == 1) else chs_raw
+            tot = sum(len(c) for c in chs) + CHAIN_GAP * max(0, len(chs) - 1)
+            at = np.zeros((1, tot, 1280 + 30), np.float32)
+            am = np.zeros((1, tot), bool)
+            asub = np.zeros((1, tot), np.int64)
+            cur = 0
+            for ci, cs in enumerate(chs):
+                L = len(cs)
+                at[0, cur:cur+L, :1280] = esm[cs]
+                at[0, cur:cur+L, 1280:] = compute_antigen_chain_bio(cs)
+                am[0, cur:cur+L] = True
+                asub[0, cur:cur+L] = 0 if len(chs) == 1 else min(ci + 1, 3)
+                cur += L + CHAIN_GAP
+            ws = np.array([len(c) for c in chs], np.float32)
+            ag_m = (np.stack([esm[c].astype(np.float32).mean(0) for c in chs]) * ws[:,None]).sum(0) / ws.sum()
+            ag_pack[tk] = (
+                torch.from_numpy(at).to(args.device),
+                torch.from_numpy(am).to(args.device),
+                torch.from_numpy(asub).to(args.device),
+                torch.from_numpy(ag_m[None]).to(args.device),
+            )
 
-    rows = []
-    for r in df.itertuples():
-        vh, vl = r.vh_c, r.vl_c
-        ih, il = igb[(vh, vl)]
-        hb, lb = compute_antibody_bio(vh, True), compute_antibody_bio(vl, False)
-        hcw = (1.2*hb[:,29] + 1.2*hb[:,30] + 2.5*hb[:,31]).astype(np.float32)
-        lcw = (1.2*lb[:,29] + 1.2*lb[:,30] + 2.2*lb[:,31]).astype(np.float32)
-        vht = torch.from_numpy(np.concatenate([esm[vh], ih, hb], -1)[None].astype(np.float32)).to(args.device)
-        vlt = torch.from_numpy(np.concatenate([esm[vl], il, lb], -1)[None].astype(np.float32)).to(args.device)
-        vhm = torch.ones((1, len(vh)), dtype=torch.bool, device=args.device)
-        vlm = torch.ones((1, len(vl)), dtype=torch.bool, device=args.device)
-        vhct = torch.from_numpy(hcw[None]).to(args.device)
-        vlct = torch.from_numpy(lcw[None]).to(args.device)
+        rows, ab_vec_list = [], []
+        for r in df.itertuples():
+            vh, vl = r.vh_c, r.vl_c
+            ih, il = igb[(vh, vl)]
+            hb, lb = compute_antibody_bio(vh, True), compute_antibody_bio(vl, False)
+            hcw = (1.2*hb[:,29] + 1.2*hb[:,30] + 2.5*hb[:,31]).astype(np.float32)
+            lcw = (1.2*lb[:,29] + 1.2*lb[:,30] + 2.2*lb[:,31]).astype(np.float32)
+            vht = torch.from_numpy(np.concatenate([esm[vh], ih, hb], -1)[None].astype(np.float32)).to(args.device)
+            vlt = torch.from_numpy(np.concatenate([esm[vl], il, lb], -1)[None].astype(np.float32)).to(args.device)
+            vhm = torch.ones((1, len(vh)), dtype=torch.bool, device=args.device)
+            vlm = torch.ones((1, len(vl)), dtype=torch.bool, device=args.device)
+            vhct = torch.from_numpy(hcw[None]).to(args.device)
+            vlct = torch.from_numpy(lcw[None]).to(args.device)
 
-        ab_vec = np.concatenate([
-            esm[vh].astype(np.float32).mean(0), esm[vl].astype(np.float32).mean(0),
-            cdr_mean(esm[vh], vh, True), cdr_mean(esm[vl], vl, False),
-            ih.astype(np.float32).mean(0), il.astype(np.float32).mean(0),
-            cdr_mean(ih, vh, True), cdr_mean(il, vl, False),
-        ])[None].astype(np.float32)
-        ab_vt = torch.from_numpy(ab_vec).to(args.device)
+            ab_vec = np.concatenate([
+                esm[vh].astype(np.float32).mean(0), esm[vl].astype(np.float32).mean(0),
+                cdr_mean(esm[vh], vh, True), cdr_mean(esm[vl], vl, False),
+                ih.astype(np.float32).mean(0), il.astype(np.float32).mean(0),
+                cdr_mean(ih, vh, True), cdr_mean(il, vl, False),
+            ]).astype(np.float32)
+            ab_vec_list.append(ab_vec)
+            ab_vt = torch.from_numpy(ab_vec[None]).to(args.device)
 
-        rec = {"name": r.name, "vh": vh, "vl": vl}
-        hybs = {}
-        for tk, (agt, agm, ags, ag_vt) in ag_pack.items():
-            pm_l = []
-            for m in ms_models:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(args.device == "cuda")):
-                    lg = m(vht, vhm, vhct, vlt, vlm, vlct, agt, agm, ags)[0]
-                pm_l.append(float(torch.sigmoid(lg.float()).item()))
-            pd_l = [float(torch.sigmoid(m(ab_vt, ag_vt)[0]).item()) for m in du_models]
-            pm, pd_ = float(np.mean(pm_l)), float(np.mean(pd_l))
-            hv = args.w_msmc * pm + (1 - args.w_msmc) * pd_
-            hybs[tk] = hv
-            rec[f"hybrid_{tk}"] = round(hv, 4)
-            rec[f"msmc_{tk}"] = round(pm, 4)
-            rec[f"dual_{tk}"] = round(pd_, 4)
-        # Cross-target relative margin (exposes globally inflated long/aromatic CDR-H3 baselines!)
-        if len(hybs) >= 2:
-            rec["ab_global_mean_prob"] = round(float(np.mean(list(hybs.values()))), 4)
-            for tk, hv in hybs.items():
-                others = [v for k2, v in hybs.items() if k2 != tk]
-                rec[f"rel_margin_{tk}"] = round(hv - float(np.mean(others)), 4)
-        rows.append(rec)
+            rec = {"name": r.name, "vh": vh, "vl": vl}
+            hybs = {}
+            for tk, (agt, agm, ags, ag_vt) in ag_pack.items():
+                pm_l = []
+                for m in ms_models:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(args.device == "cuda")):
+                        lg = m(vht, vhm, vhct, vlt, vlm, vlct, agt, agm, ags)[0]
+                    pm_l.append(float(torch.sigmoid(lg.float()).item()))
+                pd_l = [float(torch.sigmoid(m(ab_vt, ag_vt)[0]).item()) for m in du_models]
+                pm, pd_ = float(np.mean(pm_l)), float(np.mean(pd_l))
+                hv = args.w_msmc * pm + (1 - args.w_msmc) * pd_
+                hybs[tk] = hv
+                rec[f"hybrid_{tk}"] = round(hv, 4)
+                rec[f"msmc_{tk}"] = round(pm, 4)
+                rec[f"dual_{tk}"] = round(pd_, 4)
+            if len(hybs) >= 2:
+                rec["ab_global_mean_prob"] = round(float(np.mean(list(hybs.values()))), 4)
+                for tk, hv in hybs.items():
+                    others = [v for k2, v in hybs.items() if k2 != tk]
+                    rec[f"rel_margin_{tk}"] = round(hv - float(np.mean(others)), 4)
+            rows.append(rec)
 
-    out_df = pd.DataFrame(rows)
-    # Batch column-wise z-score relative specificity when N >= 5 candidates & >= 2 targets
-    if len(out_df) >= 5 and len(tmap) >= 2:
-        tks = list(tmap.keys())
-        zmat = np.column_stack([
-            (out_df[f"hybrid_{tk}"].values - out_df[f"hybrid_{tk}"].mean()) / max(1e-6, out_df[f"hybrid_{tk}"].std())
-            for tk in tks
-        ])
-        for j, tk in enumerate(tks):
-            other_z = np.delete(zmat, j, axis=1).mean(axis=1)
-            out_df[f"rel_z_{tk}"] = np.round(zmat[:, j] - other_z, 3)
+        out_df = pd.DataFrame(rows)
+        rank_cols = {tk: f"hybrid_{tk}" for tk in tmap}
+        if probe_bundle is not None:
+            p_scores = score_custom_probe(probe_bundle, np.stack(ab_vec_list))
+            p_tgt = str(probe_bundle.get("target", "custom"))
+            p_col = f"probe_{p_tgt}"
+            out_df[p_col] = np.round(p_scores, 4)
+            if p_tgt in tmap:
+                rank_cols[p_tgt] = p_col
+                print(f"Applied custom L2 probe '{args.custom_probe_pkl}' -> ranking target '{p_tgt}' by {p_col}.")
+            else:
+                print(
+                    f"[WARN] Custom L2 probe target '{p_tgt}' is not in --targets {list(tmap.keys())}; "
+                    f"scores written to column '{p_col}' without overriding target ranking."
+                )
 
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    out_df.drop(columns=["vh", "vl"]).to_csv(args.out, index=False)
-    print(f"Saved Stage-1 v3 predictions -> {args.out}")
+        if len(out_df) >= 5 and len(tmap) >= 2:
+            tks = list(tmap.keys())
+            zmat = np.column_stack([
+                (out_df[f"hybrid_{tk}"].values - out_df[f"hybrid_{tk}"].mean()) / max(1e-6, out_df[f"hybrid_{tk}"].std())
+                for tk in tks
+            ])
+            for j, tk in enumerate(tks):
+                other_z = np.delete(zmat, j, axis=1).mean(axis=1)
+                out_df[f"rel_z_{tk}"] = np.round(zmat[:, j] - other_z, 3)
 
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        out_df.drop(columns=["vh", "vl"]).to_csv(args.out, index=False)
+        print(f"Saved Stage-1 predictions -> {args.out}")
+
+    def _select_top(tk: str) -> pd.DataFrame:
+        rcol = rank_cols.get(tk)
+        if rcol and rcol in out_df.columns:
+            return out_df.sort_values(rcol, ascending=False).head(args.top_k)
+        return out_df.head(args.top_k) if (args.top_k and args.top_k > 0 and not args.skip_stage1) else out_df
+
+    manifest_rows = []
     if args.emit_boltz_dir:
         bd = Path(args.emit_boltz_dir)
         bd.mkdir(parents=True, exist_ok=True)
@@ -750,7 +1220,7 @@ def main():
                     cand = tdir / fn
                     if cand.exists():
                         tpl_cif, tpl_ids = str(cand.resolve()), cids
-            top = out_df.sort_values(f"hybrid_{tk}", ascending=False).head(args.top_k)
+            top = _select_top(tk)
             for r in top.itertuples():
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(r.name))
                 if args.dual_template_mode and tpl_cif:
@@ -759,6 +1229,8 @@ def main():
                         bd / f"{tk}_tpl__{safe}.yaml", r.vh, r.vl, astr,
                         tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids, tpl_force=True, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
                     )
+                    manifest_rows.append({"job_id": f"{tk}_notpl__{safe}", "panel": f"{tk}_notpl", "base_panel": tk, "template_mode": "notpl", "ab_key": safe, "input_name": r.name})
+                    manifest_rows.append({"job_id": f"{tk}_tpl__{safe}", "panel": f"{tk}_tpl", "base_panel": tk, "template_mode": "tpl", "ab_key": safe, "input_name": r.name})
                     n_em += 2
                 else:
                     write_boltz_yaml(
@@ -766,6 +1238,7 @@ def main():
                         tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids,
                         tpl_force=args.template_force, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
                     )
+                    manifest_rows.append({"job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk, "template_mode": "default", "ab_key": safe, "input_name": r.name})
                     n_em += 1
                 emitted_abs[safe] = (r.vh, r.vl)
         n_dec = 0
@@ -782,16 +1255,24 @@ def main():
                         tpl_force=True, tpl_threshold=2.0,
                     )
                     n_dec += 1
+        if manifest_rows:
+            mf_out = bd.parent / "stage2_manifest.csv"
+            pd.DataFrame(manifest_rows).drop_duplicates(["panel", "ab_key"]).to_csv(mf_out, index=False)
         tmode = "DUAL(notpl+force)" if args.dual_template_mode else ("OFF" if args.no_templates else ("FORCE" if args.template_force else "SOFT"))
-        print(f"Emitted {n_em} viral + {n_dec} GFP decoy Boltz-2 YAMLs -> {bd}/ (templates={tmode})")
+        print(f"Emitted {n_em} target + {n_dec} GFP decoy Boltz-2 YAMLs -> {bd}/ (templates={tmode})")
     if args.emit_chai1_dir:
-        cd = Path(args.emit_chai1_dir); cd.mkdir(parents=True, exist_ok=True)
-        n_c1 = 0
+        cd = Path(args.emit_chai1_dir)
+        cd.mkdir(parents=True, exist_ok=True)
+        n_c1, c1_manifest = 0, []
         for tk, astr in tmap.items():
-            for r in out_df.sort_values(f"hybrid_{tk}", ascending=False).head(args.top_k).itertuples():
+            for r in _select_top(tk).itertuples():
                 safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(r.name))
                 write_chai1_fasta(cd / f"{tk}__{safe}.fasta", r.vh, r.vl, astr)
+                c1_manifest.append({"job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk, "template_mode": "default", "ab_key": safe, "input_name": r.name})
                 n_c1 += 1
+        if c1_manifest and not manifest_rows:
+            mf_out = cd.parent / "stage2_manifest.csv"
+            pd.DataFrame(c1_manifest).drop_duplicates(["panel", "ab_key"]).to_csv(mf_out, index=False)
         print(f"Emitted {n_c1} Chai-1 FASTAs -> {cd}/")
 
 

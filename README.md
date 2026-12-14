@@ -6,7 +6,9 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-**AbAgScreen** is a two-stage antibody–antigen screening and 3D epitope mapping pipeline that combines sequence-based pre-screening (paired IgBert and ESM-2 650M) with structure co-folding (Boltz-2.2.1 and optional Chai-1 v2). It ships with curated reference constructs and antibody-free apo templates for Epstein–Barr virus (EBV: `gB`, `gH/gL[/gp42]`, `gp42`, `gp350`, `EBNA1`) and Chikungunya virus (CHIKV: `E3-E2-E1`), and supports arbitrary single- or multi-chain antigens via `--custom_ag`.
+**AbAgScreen** is a two-stage antibody–antigen screening and 3D epitope mapping pipeline combining sequence pre-screening (paired IgBert and ESM-2 650M) with structure co-folding (Boltz-2.2.1 and optional Chai-1 v2). It includes curated reference constructs and antibody-free apo templates for Epstein–Barr virus (EBV: `gB`, `gH/gL[/gp42]`, `gp42`, `gp350`, `EBNA1`) and Chikungunya virus (CHIKV: `E3-E2-E1`), and accepts arbitrary single- or multi-chain antigens via `--custom_ag`.
+
+For experimentally confirmed binders where the goal is **conditional epitope localization** rather than binding classification, Stage 1 can be bypassed directly via `--skip_stage1`.
 
 ---
 
@@ -14,19 +16,19 @@
 
 ```mermaid
 flowchart LR
-    A["Candidate CSV<br/>(name, vh, vl)"] --> B["Stage 1: Sequence Filter<br/>Paired IgBert + ESM-2 650M<br/>+ cross-target rel_margin"]
-    B -->|"Top-K YAMLs<br/>(homooligomers, apo templates,<br/>optional GFP decoy)"| C["Stage 2a: Boltz-2.2.1<br/>4 samples x 75 steps"]
+    A["Candidate CSV<br/>(name, vh, vl)"] --> B["Stage 1: Sequence Filter<br/>Paired IgBert + ESM-2 650M<br/>(or --skip_stage1)"]
+    B -->|"Top-K YAMLs + manifest<br/>(homooligomers, apo templates,<br/>optional GFP decoy)"| C["Stage 2a: Boltz-2.2.1<br/>4 samples x 75 steps"]
     B -->|"Optional FASTAs"| D["Stage 2b: Chai-1 v2<br/>Reuses Boltz-2 MSAs<br/>(.csv -> .aligned.pqt)"]
     C -->|"Cached MSAs"| D
-    C --> E["Protein-Only Parser<br/>cross-chain ipTM, sym PAE,<br/>contacts, GFP flag"]
+    C --> E["Strict Protein-Only Parser<br/>cross-chain ipTM, sym PAE,<br/>contacts, parse_status"]
     D --> F["Chai-1 Parser<br/>cross-chain ipTM & PAE/PDE"]
-    E --> G["Ranked Output CSV<br/>(ab_ag_iptm_best or<br/>50/50 dual panel-rank)"]
+    E --> G["Outer-Join Output CSV<br/>(BOTH_OK / B2_ONLY / C1_ONLY /<br/>BOTH_FAILED tracked)"]
     F --> G
 ```
 
-1. **Stage 1 (Sequence screening)**: Embeds paired heavy/light chains with `Exscientia/IgBert` and `facebook/esm2_t33_650M_UR50D`, scoring candidates with an ensemble of `MultiSAAI-MC v3` and `CDR-DualEncoder v3`. When scoring two or more targets, it also reports cross-target relative margins (`rel_margin_<target>`) to detect antibodies with broadly elevated baseline scores.
-2. **Stage 2a (Boltz-2.2.1 co-folding)**: Emits Boltz-2 YAMLs with automatic shared-entity handling for homooligomers (`id: [C, D, E]`), optional antibody-free apo templates, optional GFP (`1EMA`) stickiness decoys, and optional covalent `NAG` glycans at `N-X-S/T` sequons. The parser computes cross-interface `Ab <-> Ag` `ipTM` and symmetric `PAE` strictly over protein chains (excluding intra-Fab `VH-VL`, intra-antigen, and ligand blocks).
-3. **Stage 2b (Optional Chai-1 v2 & rank fusion)**: Converts Boltz-2 `.csv` MSAs into Chai-1 `.aligned.pqt` files so MSAs are not recomputed, runs Chai-1 v2 with automatic VRAM offload fallback, and combines Boltz-2 and Chai-1 via 50/50 within-panel rank averaging.
+1. **Stage 1 (Sequence screening, optional via `--skip_stage1`)**: Embeds paired heavy/light chains with `Exscientia/IgBert` and `facebook/esm2_t33_650M_UR50D`, scoring candidates with an ensemble of `MultiSAAI-MC v3` and `CDR-DualEncoder v3`. When scoring two or more targets, cross-target relative margins (`rel_margin_<target>`) are reported to flag antibodies with broadly elevated baseline scores.
+2. **Stage 2a (Boltz-2.2.1 co-folding)**: Emits Boltz-2 YAMLs (and a `stage2_manifest.csv`) with shared-entity syntax for homooligomers (`id: [C, D, E]`), optional antibody-free apo templates, optional GFP (`1EMA`) stickiness decoys, and optional covalent `NAG` glycans at `N-X-S/T` sequons. The parser computes strict cross-interface `Ab <-> Ag` `ipTM` (maximum over verified `(VH/VL, Ag_protein)` pairs; `ab_ag_pair_mean` also reported) and symmetric `PAE` strictly over verified protein chains—missing or mismatched interface metrics stay `NaN` with explicit `parse_status` / `parse_error` (global `iptm` is reported separately in `global_iptm_best` and never mixed into `ab_ag_iptm_best`).
+3. **Stage 2b (Optional Chai-1 v2 & rank fusion)**: Converts Boltz-2 `.csv` MSAs into Chai-1 `.aligned.pqt` files so MSAs are reused, runs Chai-1 v2 with per-module CPU offload fallback for long complexes (`>1,024 aa`) or OOM, and merges Boltz-2 and Chai-1 via outer join (`BOTH_OK`, `B2_ONLY`, `C1_ONLY`, `BOTH_FAILED`). Strict dual-model rank columns are populated only for `BOTH_OK` candidates; single-model fallback ranks are isolated in `fallback_rank_score` / `score_source`.
 
 ---
 
@@ -46,26 +48,26 @@ cd checkpoints && sha256sum -c SHA256SUMS.txt && cd ..
 
 ### 2. Set up environments
 
-Stage 1 (Python 3.12) and Stage 2 (Python 3.11) are kept in separate environments to avoid dependency conflicts:
+Stage 1 (Python 3.12) and Stage 2 (Python 3.11) are kept in separate environments:
 
 ```bash
 bash scripts/setup_envs.sh              # Stage 1 + Boltz-2.2.1
 WITH_CHAI1=1 bash scripts/setup_envs.sh # Also create isolated Chai-1 v2 venv
 ```
 
-Upstream pretrained weights (`facebook/esm2_t33_650M_UR50D`, `Exscientia/IgBert`, `Boltz-2`, and optionally `Chai-1 v2`) are downloaded automatically on first run. A CUDA container definition is also provided in [Dockerfile](Dockerfile) (`docker build -t abagscreen .`, or `--build-arg INSTALL_CHAI1=1`).
+Upstream weights (`facebook/esm2_t33_650M_UR50D`, `Exscientia/IgBert`, `Boltz-2`, and optionally `Chai-1 v2`) download automatically on first run. A CUDA container build is provided in [Dockerfile](Dockerfile).
 
 ---
 
 ## Quick Start
 
-List built-in reference viral targets (CPU only, no `torch` required):
+List built-in reference targets (CPU only, no `torch` required):
 
 ```bash
 python src/predict_v3.py --list_targets
 ```
 
-Prepare an input CSV with columns `name,vh,vl` (see [examples/sample_antibodies.csv](examples/sample_antibodies.csv) for four public PDB antibodies) and run the pipeline:
+Prepare an input CSV with columns `name,vh,vl` (see [examples/sample_antibodies.csv](examples/sample_antibodies.csv)) and run the pipeline:
 
 ```bash
 export STAGE1_PY=/path/to/envs/abagscreen_s1/bin/python
@@ -78,7 +80,7 @@ bash scripts/run_pipeline.sh \
   --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1
 ```
 
-Pass `--dry_run` to print the commands without executing them. For manual step-by-step CLI usage or custom antigens (`--custom_ag "CHAIN1|CHAIN2"`), see [examples/expected_workflow.md](examples/expected_workflow.md). For few-shot adaptation once experimental binding labels are available, run `python src/finetune_fewshot.py --help`.
+Pass `--dry_run` to inspect commands without running them, or `--skip_stage1` to route experimentally confirmed binders straight to Stage-2 structure prediction and epitope mapping. See [examples/expected_workflow.md](examples/expected_workflow.md) for manual step-by-step CLI commands, custom antigens (`--custom_ag`), and experimental few-shot adaptation (`src/finetune_fewshot.py` -> `--custom_dual_dir` / `--custom_probe_pkl`).
 
 ---
 
@@ -87,9 +89,10 @@ Pass `--dry_run` to print the commands without executing them. For manual step-b
 | Scenario | Recommended flags | Primary outputs |
 |---|---|---|
 | Standard binder screening (folded domains) | Default protein-only Boltz-2 + `--emit_decoy_gfp` | `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `n_ge_060`, `min_sym_pae_best` |
-| Dual-model cross-checking / epitope coverage | Add `--with_chai1` (`scripts/run_pipeline.sh`) | `dual_panel_rank_50_50`, `agreement_flag` |
-| Flexible quaternary complexes (`EBV_gH_gL_gp42`) | `--dual_template_mode` (`--dual_template` in wrapper) | Inspect both un-templated and apo-templated poses |
-| Epitope mapping on heavily glycosylated antigens (`EBV_gp350`) | `--add_nglycans` and/or Chai-1 v2 | 3D `<5 Å` contacts (use protein-only runs for binary ranking) |
+| Conditional epitope mapping (known binders) | `--skip_stage1` (+ `--with_chai1` / `--add_nglycans` as needed) | 3D `<5 Å` contacts, `pose_jaccard`, `cdr_frac_best` |
+| Dual-model cross-checking | `--with_chai1` (`scripts/run_pipeline.sh`) | `fusion_status`, `dual_panel_rank_50_50`, `agreement_flag` |
+| Flexible quaternary complexes (`EBV_gH_gL_gp42`) | `--dual_template_mode` (`--dual_template` in wrapper) | Un-templated and apo-templated poses side by side |
+| Heavily glycosylated epitope mapping (`EBV_gp350`) | `--add_nglycans` and/or Chai-1 v2 | 3D `<5 Å` contacts (use protein-only runs for binary ranking) |
 | Oligomeric crown / inter-protomer epitopes | `CHIKV_E2_AB_trimer`, `EBV_gB_D34_trimer`, `EBV_gB_D1_trimer` | Contacts across symmetric chains `C/D/E` |
 | Intrinsically disordered segments (`EBV_EBNA1_1_120`) | Match truncated construct in Stage 1 | `hybrid_*`, `rel_margin_*`, `n_polar_35_mean` |
 
@@ -97,33 +100,35 @@ Pass `--dry_run` to print the commands without executing them. For manual step-b
 
 ## Benchmarks
 
-Detailed protocol descriptions, per-panel breakdowns, and full provenance are recorded in [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md).
+Detailed experimental provenance, per-panel tables, and the `v0.2.0` cluster-bootstrap addendum are recorded in [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md).
 
 ### Stage 1 (Sequence models)
 
-All Stage-1 splits enforce `<40%` antigen sequence identity and `<85%` antibody sequence identity (`C3`) with balanced node degrees (`ab_only = ag_only = 0.5000`):
+Stage-1 splits control sequence identity (`C3`: `<40%` antigen, `<85%` antibody) with balanced node degrees (`ab_only = ag_only = 0.5000`). Note that pretraining corpora of upstream foundation models (`ESM-2`, `IgBert`, `Boltz-2`, `Chai-1`) cannot be exhaustively audited for indirect overlap.
 
-- **Split leakage control**: Naive random split AUROC is `0.7929` vs `0.5767` under strict `C3`.
-- **v3 models**: `MultiSAAI-MC v3` (`TestC3 = 0.6202`, `SAbC3 = 0.6505`), `CDR-DualEncoder v3` (`TestC3 = 0.5920`, `SAbC3 = 0.6568`, `Core4 = 0.6258`, external `AbSci chi3l2 [0% train identity] = 0.9308`), and `v3_hybrid (0.45 / 0.55)` (`TestC3 = 0.6035`, `SAbC3 = 0.6568`).
-- **Epitope specificity**: On 230 unseen structures, sequence-only models show `Δ ≈ 0.000` between matched and mismatched antibodies on the same antigen, motivating Stage-2 3D co-folding.
+- **Split sensitivity**: Naive random split AUROC is `0.7929` vs `0.5767` under `C3`, illustrating strong dependence on homology and split construction.
+- **v3 models**: `MultiSAAI-MC v3` (`TestC3 = 0.6202`, `SAbC3 = 0.6505`), `CDR-DualEncoder v3` (`TestC3 = 0.5920`, `SAbC3 = 0.6568`, `Core4 = 0.6258`, external `AbSci chi3l2 [0% train identity] = 0.9308`), and `v3_hybrid (0.45 / 0.55)` (`TestC3 = 0.6035`, `SAbC3 = 0.6568`). On `TestC3`, the hybrid does not exceed `MultiSAAI-MC v3` alone.
+- **Sequence-only antibody-conditioned epitope check**: Across 230 unseen structures, tested sequence models showed `Δ ≈ 0.000` between matched and mismatched antibodies on the same antigen (`0.6650 vs 0.6662` SAbDab C3; `0.6269 vs 0.6267` EBV/CHIKV), motivating Stage-2 3D co-folding.
 
 ### Stage 2 (Boltz-2.2.1 vs Chai-1 v2 on `GRAND_52`)
 
-Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 7 viral panels, exact `1+ / 1−` per antibody) using identical cached paired MSAs, `3` recycles, `75` diffusion steps, `4` samples, `seed = 42`, `0 / 52` failures (peak `16.35 GB` VRAM at `1,024 aa`; Chai-1 pure-MSA mode `use_esm_embeddings=False`):
+Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 7 viral panels, `26` unique antibodies) using identical cached paired MSAs, `3` recycles, `75` steps, `4` samples, `seed = 42`, `0 / 52` failures (peak `16.35 GB` VRAM at `1,024 aa`; Chai-1 pure-MSA mode `use_esm_embeddings=False`). Confidence intervals and `p` values below use **10,000× antibody-cluster paired bootstrap (`cluster = ab_key`)** from `experiments/27_cluster_bootstrap_audit.py`:
 
-| Subset | `n` (`pos/neg`) | Boltz-2 `ipTM` | Chai-1 `ipTM` | 50/50 Dual Panel-Rank `[95% CI]` | Two-sided `p` vs Boltz-2 |
+| Subset | `n` (`pos/neg`, Ab clusters) | Boltz-2 `ipTM` | Chai-1 `ipTM` | 50/50 Dual Panel-Rank `[cluster 95% CI]` | `Δ` vs Boltz-2 `[95% CI]` (`p`) |
 |---|---:|---:|---:|---:|---:|
-| `C1_24` (initial cohort) | 24 (12/12) | `0.5556` | `0.5972` | `0.6701` `[0.430, 0.871]` | `0.299` |
-| `NEW_28` (independent, 0 Ab overlap) | 28 (14/14) | `0.7449` | `0.5510` | `0.6964` `[0.462, 0.900]` | `0.658` |
-| `GRAND_52` (all 7 panels) | 52 (26/26) | `0.6509` | `0.5680` | `0.6812` `[0.522, 0.824]`* | `0.690` |
-| `GRAND_POST_45` (post-cutoff + non-PDB) | 45 (19/26) | `0.6842` | `0.6518` | `0.7206` `[0.549, 0.875]` | `0.577` |
-| `NEW_POST_23` (independent post + non-PDB) | 23 (9/14) | `0.7460` | `0.6587` | `0.7738` (pooled rank `0.8095`) | `0.597` |
+| `C1_24` (initial cohort) | 24 (12/12, 12) | `0.5556` | `0.5972` | `0.6701` `[0.469, 0.844]` | `+0.1146` `[-0.164, +0.402]` (`0.390`) |
+| `NEW_28` (independent, 0 Ab overlap) | 28 (14/14, 14) | `0.7449` | `0.5510` | `0.6990` `[0.490, 0.916]` | `-0.0459` `[-0.306, +0.219]` (`0.740`) |
+| `GRAND_52` (all 7 panels) | 52 (26/26, 26) | `0.6509` | `0.5680` | `0.6820` `[0.551, 0.811]` | `+0.0311` `[-0.140, +0.202]` (`0.695`) |
+| `GRAND_POST_45` (post-cutoff + non-PDB) | 45 (19/26, 24) | `0.6842` | `0.6518` | `0.7206` `[0.582, 0.861]` | `+0.0364` `[-0.121, +0.205]` (`0.633`) |
+| `NEW_POST_23` (indep. post + non-PDB) | 23 (9/14, 14) | `0.7460` | `0.6587` | `0.7738` `[0.559, 1.000]` | `+0.0278` `[-0.237, +0.318]` (`0.909`) |
 
-*\*CLI exact-tie rounding yields `0.6820`. Pooled dual-model deltas are not statistically significant at `n = 23–52` (`p ≥ 0.30`, 10,000× paired bootstrap).*
+*Pooled dual-model deltas are not statistically significant at `n = 23–52` (`p ≥ 0.39`). Leave-one-panel-out sensitivity on `GRAND_52` spans `0.621–0.681` (Boltz-2) and `0.631–0.731` (dual panel-rank).*
 
-- **Model complementarity**: `Boltz-2` and `Chai-1` correlate more strongly on true binders (`r = 0.421`) than on hard negatives (`r = 0.137`). Their raw `ipTM` scales differ (`Boltz-2` mean `0.670 / 0.577` vs `Chai-1` `0.231 / 0.204`), so outputs are combined by rank. `Chai-1` ranked higher on 4/5 EBV panels (`n = 38` dual panel-rank `0.7410`), while `Boltz-2` led on CHIKV `E2|E1` monomers and `EBV_gp42`.
+- **Model complementarity**: `Boltz-2` and `Chai-1` correlate more on positives (`r = 0.421`) than on hard negatives (`r = 0.137`), with distinct raw `ipTM` scales (`Boltz-2` mean `0.670 / 0.577` vs `Chai-1` `0.231 / 0.204`). `Chai-1` ranked higher on 4/5 EBV panels, while `Boltz-2` led on CHIKV `E2|E1` monomers and `EBV_gp42`.
 - **Oligomer and apo-template modeling (`Boltz-2`)**: Modeling `CHIKV (E2[0:265])₃` as a homotrimer raised post-cutoff CHIKV AUROC from `0.444 / 0.333` to `0.7778`; adding the apo `5T1D` template to `EBV_gH|gL|gp42` recovered post-cutoff `9ivj` (`0/9 -> 13/23`, `F1 = 0.634`); adding `3FVC` to `EBV_gB` lifted AUROC from `0.500` to `0.688` (`0.875` post-cutoff), and domain trimers recovered `7fbi_3A3` (`F1 = 0.476`), `7fbi_3A5` (`0.522`), and `8yy6_Fab5` (`0.842`).
-- **3D `<5 Å` epitope recovery (`19` PDB positives, protein-only)**: At `oracle-4 F1 ≥ 0.40`, Boltz-2 recovered `6/19 (31.6%)`, Chai-1 recovered `8/19 (42.1%)`, and their union reached `12/19 (63.2%)` (`8/11 = 72.7%` post-cutoff `2024–2026`). Including apo-template and trimer runs brings total coverage to `15/19 (78.9%)` (`9/11 = 81.8%` post-cutoff).
+- **3D `<5 Å` epitope recovery (`19` PDB positives; `12` post-cutoff `2024–2026`, protein-only)**:
+  - **Top-1 (`F1 ≥ 0.40`)**: Boltz-2 `3/19 (15.8%)`, Chai-1 `4/19 (21.1%)`, Top-1 union `6/19 (31.6%)` (`2/12`, `3/12`, `4/12 [33.3%]` post-cutoff). At `Top-1 F1 ≥ 0.30`: Boltz-2 `4/19`, Chai-1 `8/19`, union `10/19 (52.6%)` (`6/12 [50.0%]` post-cutoff).
+  - **Oracle-4 (`F1 ≥ 0.40`, candidate generation upper bound across 4 samples)**: Boltz-2 `6/19 (31.6%)`, Chai-1 `8/19 (42.1%)`, dual union `12/19 (63.2%)` (`8/12 [66.7%]` post-cutoff). Across additional apo-template and trimer runs, multi-condition oracle coverage reaches `15/19 (78.9%)`; oracle coverage reflects pose generation capacity rather than blind Top-1 accuracy.
 
 <details>
 <summary>Benchmark figures (12 vector SVG files in <code>results/figures/</code>)</summary>
@@ -131,7 +136,7 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 1. [fig1_benchmark_ablation.svg](results/figures/fig1_benchmark_ablation.svg) — Random vs strict C3 split ablation
 2. [fig2_ebv_chik_targets_and_epitopes.svg](results/figures/fig2_ebv_chik_targets_and_epitopes.svg) — EBV and CHIKV target coverage and native epitopes
 3. [fig3_epitope_hotspot_profiles.svg](results/figures/fig3_epitope_hotspot_profiles.svg) — Residue-level epitope hotspot profiles
-4. [fig4_v2_vs_v3_progression.svg](results/figures/fig4_v2_vs_v3_progression.svg) — Stage-1 v2 to v3 progression and sequence-only specificity ceiling
+4. [fig4_v2_vs_v3_progression.svg](results/figures/fig4_v2_vs_v3_progression.svg) — Stage-1 v2 to v3 progression and sequence-only specificity check
 5. [fig5_stage1_vs_stage2_boltz2.svg](results/figures/fig5_stage1_vs_stage2_boltz2.svg) — Stage 1 vs Stage 2 Boltz-2 comparison on C1
 6. [fig6_loco_fewshot_overfitting.svg](results/figures/fig6_loco_fewshot_overfitting.svg) — 5-fold `ab_clu85` LOCO few-shot and forgetting audit
 7. [fig7_boltz2_c1_vs_c2_templates.svg](results/figures/fig7_boltz2_c1_vs_c2_templates.svg) — Un-templated (C1) vs apo-templated (C2) and GFP decoys
@@ -147,12 +152,14 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 
 ## Known Limitations and Negative Results
 
-- **GFP decoy subtraction**: Subtracting `1.0 × GFP ipTM` degraded ranking on non-sticky antibodies (`NEW_POST_23`: `0.746 -> 0.627`, `p = 0.042`). The default sort remains `ab_ag_iptm_best`, with GFP used as an extreme-outlier flag (`HIGH_STICKY` when `gfp_mean ≥ 0.55` or `gfp_frac_ge_060 ≥ 0.50`).
-- **BSA (`3V03`) decoy**: Showed no positive correlation with GFP (`r = -0.147`) and lowered AUROC on both C1 and C2; not included in the pipeline.
-- **Covalent N-glycans (`--add_nglycans`)**: Improved `<5 Å` epitope recovery on `EBV_gp350` (`3/4` structures rescued, including `9pf9`: `0.00 -> 0.39`), but reduced binary binder AUROC (`gp350`: `0.680 -> 0.480`, `gH/gL`: `0.889 -> 0.667`). Use protein-only runs for binary ranking and `--add_nglycans` for epitope localization on heavily glycosylated antigens.
-- **Auxiliary interface features**: `+salt_bridges` and `-gly_hit_85A` improved un-templated Boltz-2 panels (`macro 0.649 -> 0.752`), but degraded on `CHIKV` and `EBV_gB` trimers and did not replicate on Chai-1 coordinates (`macro 0.491 / 0.479`). `dSASA`, clash counts, and apolar fraction did not replicate on `NEW_28`. All are exported as auxiliary columns only.
-- **Disordered regions and short peptides**: Boltz-2 `ipTM` is unreliable on intrinsically disordered segments (e.g., `EBV_EBNA1_1_120`) and tends to saturate on short naked peptides (`0.89–0.97`). Match the experimental construct length and combine Stage-1 scores with contact inspection.
-- **Small-sample fine-tuning**: Naive target-only fine-tuning reduced general `TestC3` AUROC by `-0.0341`. Keep zero-shot weights when `n_pos < 5`, or use `src/finetune_fewshot.py` with clonotype-grouped CV and forgetting checks.
+- **GFP decoy subtraction**: Subtracting `1.0 × GFP ipTM` degraded ranking on non-sticky antibodies (`NEW_POST_23`: `0.746 -> 0.627`, `p = 0.042`). Default sort remains `ab_ag_iptm_best`, with GFP used as a multi-sample extreme-outlier flag (`HIGH_STICKY`).
+- **BSA (`3V03`) decoy**: No positive correlation with GFP (`r = -0.147`) and lowered AUROC on C1 and C2; not included.
+- **Covalent N-glycans (`--add_nglycans`)**: Improved `<5 Å` epitope recovery on `EBV_gp350` (`3/4` structures rescued, including `9pf9`: `0.00 -> 0.39`), but reduced binary binder AUROC (`gp350`: `0.680 -> 0.480`, `gH/gL`: `0.889 -> 0.667`).
+- **Auxiliary interface features**: `+salt_bridges` and `-gly_hit_85A` improved un-templated Boltz-2 panels, but degraded on trimers and did not replicate on Chai-1 coordinates (`macro 0.491 / 0.479`); `dSASA`, clashes, and apolar fraction failed on `NEW_28`. Exported as auxiliary columns only.
+- **Disordered regions and short peptides**: Boltz-2 `ipTM` is unreliable on intrinsically disordered segments (e.g., `EBV_EBNA1_1_120`) and saturates on naked 20-mers (`0.89–0.97`). Match the experimental construct length.
+- **Heuristic CDR annotation**: `features.py` uses anchor-based regex heuristics (`C23`, `W41`, `[YF][YFH]C`, `[WF]G.G`) to match Stage-1 training features; diagnostic fallback flags are exposed via `annotate_cdr_approx_with_meta`, and users needing formal IMGT/Chothia numbering should run ANARCI externally.
+- **Experimental few-shot adaptation (`src/finetune_fewshot.py`)**: Uses strict head-only L2-SP (`ab_net.6 + scale + bias`, without historical sample replay) or frozen L2 linear probes. Naive target-only fine-tuning causes forgetting (`TestC3 -0.0341`). Pass an independent general validation set via `--val_csv` (never final `TestC3`) with `--max_forgetting` and `--require_forgetting_guard` when exporting neural weights.
+- **External validation**: The public benchmarks in `results/tables/` served as development/historical evaluation sets; prospective validation on newly generated independent antibody–antigen cohorts remains user-specific.
 
 ---
 
@@ -161,24 +168,24 @@ Evaluated on 52 degree-balanced complexes (`26` positive / `26` negative across 
 ```text
 ├── src/
 │   ├── abagscreen/              # Python package
-│   │   ├── predict_v3.py        # CLI: Stage 1, Boltz-2 emit/parse, Chai-1 emit, rank fusion
+│   │   ├── predict_v3.py        # CLI: Stage 1, --skip_stage1, Boltz-2 emit/parse, Chai-1 emit, outer fusion
 │   │   ├── run_chai1.py         # Chai-1 v2 runner (Boltz MSA reuse, pandas 3 patch, VRAM offload)
-│   │   ├── finetune_fewshot.py  # Clonotype-grouped (ab_clu85) few-shot adaptation CLI
-│   │   ├── features.py          # Sequence descriptors and anchor-based CDR annotation
+│   │   ├── finetune_fewshot.py  # Experimental clonotype-grouped few-shot CLI (L2 probe & head-only L2-SP)
+│   │   ├── features.py          # Sequence descriptors and heuristic CDR annotation with fallback meta
 │   │   └── models_v3.py         # MultiSAAI-MC v3 and CDR-DualEncoder v3 architectures
 │   └── {predict_v3,run_chai1,finetune_fewshot}.py  # CLI entry shims
-├── experiments/                 # 29 numbered benchmark and plotting scripts (01..26b)
+├── experiments/                 # 30 numbered benchmark, bootstrap, and plotting scripts (01..27)
 ├── scripts/                     # setup_envs.sh, run_pipeline.sh, check_release.py
 ├── templates/                   # 4 antibody-free apo mmCIF templates (3FVC, 5T1D, 3N42, 1EMA)
 ├── data/processed/              # Frozen C3 benchmark splits (v2/v3) & reference_viral_antigens.json
 ├── checkpoints/                 # SHA256SUMS.txt & download notes (weights hosted on Releases)
 ├── results/
 │   ├── figures/                 # 12 benchmark SVG figures
-│   └── tables/                  # Benchmark CSV and JSON tables
-├── examples/                    # Sample public PDB CSV and step-by-step walkthrough
+│   └── tables/                  # Benchmark CSVs & JSON audits (incl. cluster bootstrap)
+├── examples/                    # Sample public PDB CSV and walkthrough
 ├── requirements/                # Portable specs and RTX 4090 pip freeze snapshots
-├── tests/                       # 16 unit and regression tests (pytest / unittest)
-├── docs/EXPERIMENT_LOGBOOK.md   # Detailed benchmark logbook
+├── tests/                       # 27 unit and regression tests (pytest / unittest)
+├── docs/EXPERIMENT_LOGBOOK.md   # Archival benchmark logbook + v0.2.0 audit addendum
 ├── Dockerfile                   # CUDA container build
 └── .github/workflows/ci.yml     # CI workflow
 ```

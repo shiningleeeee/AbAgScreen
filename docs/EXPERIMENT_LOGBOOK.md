@@ -16,7 +16,7 @@ Archival benchmark notes for the AbAgScreen two-stage screening pipeline:
 | `CHIKV_E3_E2_E1` | `Q8JUX5` | 262–325 \| 326–692 \| 810–1224 | 64 \| 367 \| 415 aa |
 | `CHIKV_E2_E1` | `Q8JUX5` | 326–692 \| 810–1224 | 367 \| 415 aa |
 
-## Key Verified Results (Zero-Leakage Benchmarks)
+## Key Verified Results (Sequence-Identity Controlled C3 Benchmarks)
 
 ### 1. Stage-1 Sequence Models (Frozen Strict C3 `<40%` Ag & `<85%` Ab, 100% Degree-Balanced)
 - Split-inflation audit: naive random split `0.7929` vs strict C3 `0.5767` (`+0.216` leakage inflation). Monomer controls `ab_only = 0.5000`, `ag_only = 0.5000`.
@@ -168,3 +168,30 @@ $PY src/predict_v3.py --parse_boltz_dir boltz_top20_out --out results/stage2_ran
   - Parser strictly slices `pair_chains_iptm` and `pae` over **protein polymer antigen chains** (verified `0.000000` diff on 16 covalent `+NAG` complexes).
   - Adds `salt_bridges_best/mean`, `gly_hit_55A_best`, `gly_hit_85A_best/mean` (auto-skipping nuclear `EBNA1` & `DECOY_GFP`), and auxiliary within-panel `phys_rank_eq3` (default sort remains `ab_ag_iptm_best`).
   - Adds opt-in `--add_nglycans` YAML emitter flag (epitope localization only; verified against `boltz.data.parse.yaml.parse_yaml`).
+
+---
+
+### 7. Addendum (v0.2.0): Antibody-Cluster Bootstrap Audit, Top-1 vs Oracle-4 Clarification, and Reliability Fixes
+
+All historical tables above (`results/tables/boltz2_grand52.csv`, `chai1_grand52_results.csv`, `grand52_boltz2_chai1_merged.csv`, `grand52_epitope_head_to_head.csv`) are preserved unmodified. Re-auditing from raw tables via `experiments/27_cluster_bootstrap_audit.py` (`results/tables/grand52_cluster_bootstrap_audit.json`) documents the following corrections and statistical updates:
+
+1. **Antibody-cluster paired bootstrap (`cluster = ab_key`, `10,000` replicates, `seed = 42`)**:
+   - Because each antibody in `GRAND_52` contributes paired positive/negative rows across viral panels, row-level bootstrap in `25b_dual_model_bootstrap.py` ignores within-antibody dependence.
+   - Resampling unique `ab_key` clusters (`12` in `C1_24`, `14` in `NEW_28`, `26` in `GRAND_52`, `24` in `GRAND_POST_45`, `14` in `NEW_POST_23`; single-class draws dropped and counted, `16/10,000` in `C1_24`, `0` elsewhere):
+     - `C1_24`: `dual_prank = 0.6701` (`cluster 95% CI [0.469, 0.844]`, `Δ = +0.1146 [-0.164, +0.402]`, `p_cluster = 0.3904` vs `p_row = 0.2992`).
+     - `NEW_28`: `dual_prank = 0.6990` (`cluster 95% CI [0.490, 0.916]`, `Δ = -0.0459 [-0.306, +0.219]`, `p_cluster = 0.7398` vs `p_row = 0.6764`).
+     - `GRAND_52`: `dual_prank = 0.6820` (`cluster 95% CI [0.551, 0.811]`, `Δ = +0.0311 [-0.140, +0.202]`, `p_cluster = 0.6954` vs `p_row = 0.6816`).
+     - `GRAND_POST_45`: `dual_prank = 0.7206` (`cluster 95% CI [0.582, 0.861]`, `Δ = +0.0364 [-0.121, +0.205]`, `p_cluster = 0.6328` vs `p_row = 0.5770`).
+     - `NEW_POST_23`: `dual_prank = 0.7738` (`cluster 95% CI [0.559, 1.000]`, `Δ = +0.0278 [-0.237, +0.318]`, `p_cluster = 0.9086` vs `p_row = 0.8490`).
+   - **Leave-one-panel-out sensitivity (`GRAND_52`)**: dropping each of the 7 panels yields `Boltz-2 = 0.6213–0.6805` and `dual_prank = 0.6314–0.7306` (`Δ = -0.0038` to `+0.0646`).
+2. **Correction & Top-1 vs Oracle-4 epitope reporting (`grand52_epitope_head_to_head.csv`)**:
+   - The post-cutoff (`2024–2026`) subset in `grand52_epitope_head_to_head.csv` contains **12** distinct antibody–antigen PDB complex rows (previous logbook text in §6 miscounted 11).
+   - Protein-only `<5 Å` epitope recovery across all 19 PDB positives (12 post-cutoff):
+     - **Top-1 (`F1 ≥ 0.40`)**: `Boltz-2` `3/19` (`2/12`), `Chai-1` `4/19` (`3/12`), Top-1 union `6/19 (31.6%)` (`4/12 = 33.3%`).
+     - **Top-1 (`F1 ≥ 0.30`)**: `Boltz-2` `4/19` (`3/12`), `Chai-1` `8/19` (`5/12`), Top-1 union `10/19 (52.6%)` (`6/12 = 50.0%`).
+     - **Oracle-4 (`F1 ≥ 0.40`)**: `Boltz-2` `6/19` (`5/12`), `Chai-1` `8/19` (`5/12`), dual union `12/19 (63.2%)` (`8/12 = 66.7%`).
+3. **v0.2.0 reliability fixes**:
+   - Strict Boltz-2 parsing with no silent fallback to global `iptm` and no silent exception swallowing (`parse_status`, `parse_error`, `global_iptm_best`).
+   - Outer-join dual fusion preserving `BOTH_OK`, `B2_ONLY`, `C1_ONLY`, `BOTH_FAILED`, key uniqueness checks, and `--dual_template_mode` alignment (`stage2_manifest.csv`).
+   - Few-shot CLI renamed `fit_head_only_l2sp` (explicit `ab_net.6 + scale + bias` only, verified frozen invariance), real `--val_csv` + `--max_forgetting` guard (never using `TestC3`), and explicit `--custom_dual_dir` / `--custom_probe_pkl` loading in `predict_v3.py`.
+   - Added `--skip_stage1` for conditional epitope mapping on confirmed binders, strict `NaN`/empty sequence rejection, and `run_pipeline.sh` exit-code fixes.
