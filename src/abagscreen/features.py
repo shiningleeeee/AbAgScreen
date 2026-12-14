@@ -1,5 +1,7 @@
+from difflib import SequenceMatcher
 import re
 import numpy as np
+import pandas as pd
 
 AA_ORDER = "ARNDCQEGHILKMFPSTWYV"
 AA_TO_IDX = {a: i for i, a in enumerate(AA_ORDER)}
@@ -182,3 +184,215 @@ def compute_antibody_bio(seq: str, is_heavy: bool = True) -> np.ndarray:
     out[:, 29:32] = annotate_cdr_approx(seq, is_heavy=is_heavy)
     out[:, 32] = np.linspace(0.0, 1.0, L, dtype=np.float32)
     return out
+
+
+def extract_cdr3_seq(seq: str, is_heavy: bool = True) -> str:
+    """Extract approximate CDR3 loop sequence using canonical anchor heuristics."""
+    cdr = annotate_cdr_approx(seq, is_heavy=is_heavy)
+    idx = np.where(cdr[:, 2] > 0.5)[0]
+    if len(idx) > 0:
+        return "".join(seq[i] for i in idx)
+    # Fallback tail window for very short/truncated sequences
+    tail = 14 if is_heavy else 10
+    return seq[-tail:] if len(seq) >= tail else seq
+
+
+def compute_cdr_physchem(vh: str, vl: str) -> dict:
+    """Compute zero-GPU CDR physicochemical descriptors and advisory polyreactivity flags.
+
+    Flags are informational only (never hard-filter binders on their own):
+      - LONG_AROM_H3: CDR-H3 length >= 20 and aromatic (W/Y/F) fraction >= 0.25
+      - HIGH_POS_CHARGE: CDR-H3 net charge >= +4.0 or combined CDR net charge >= +7.0
+      - HIGH_HYDRO_H3: CDR-H3 length >= 14 and hydrophobic (I/L/V/F/W/Y/M) fraction >= 0.50
+    """
+    ch = annotate_cdr_approx(vh, is_heavy=True)
+    cl = annotate_cdr_approx(vl, is_heavy=False)
+    h3 = extract_cdr3_seq(vh, is_heavy=True)
+    all_cdr = (
+        "".join(vh[i] for i in range(len(vh)) if ch[i].sum() > 0)
+        + "".join(vl[i] for i in range(len(vl)) if cl[i].sum() > 0)
+    )
+    if not all_cdr:
+        all_cdr = h3
+
+    def _stats(s: str) -> dict:
+        n = max(1, len(s))
+        pos = sum(c in "KR" for c in s) + 0.1 * sum(c == "H" for c in s)
+        neg = sum(c in "DE" for c in s)
+        arom = sum(c in "WYF" for c in s)
+        hydro = sum(c in "ILVFWYM" for c in s)
+        return {
+            "len": len(s),
+            "net_q": round(float(pos - neg), 2),
+            "acid_f": round(float(neg / n), 3),
+            "basic_f": round(float(pos / n), 3),
+            "arom_f": round(float(arom / n), 3),
+            "hydro_f": round(float(hydro / n), 3),
+        }
+
+    sh3 = _stats(h3)
+    sall = _stats(all_cdr)
+    flags = []
+    if sh3["len"] >= 20 and sh3["arom_f"] >= 0.25:
+        flags.append("LONG_AROM_H3")
+    if sh3["net_q"] >= 4.0 or sall["net_q"] >= 7.0:
+        flags.append("HIGH_POS_CHARGE")
+    if sh3["hydro_f"] >= 0.50 and sh3["len"] >= 14:
+        flags.append("HIGH_HYDRO_H3")
+
+    return {
+        "cdrh3_len": int(sh3["len"]),
+        "cdrh3_net_charge": sh3["net_q"],
+        "cdrh3_acidic_frac": sh3["acid_f"],
+        "cdrh3_basic_frac": sh3["basic_f"],
+        "cdrh3_arom_frac": sh3["arom_f"],
+        "cdrh3_hydro_frac": sh3["hydro_f"],
+        "cdr_total_net_charge": sall["net_q"],
+        "polyreactivity_flags": "|".join(flags) if flags else "OK",
+    }
+
+
+def compute_charge_complementarity(h3_net_charge: float, ag_seq: str) -> float:
+    """Electrostatic complementarity (-h3_net_charge * ag_net_charge_per_residue).
+
+    Positive values indicate opposite net charges (e.g., acidic CDR-H3 against an
+    Arg/Lys-rich intrinsically disordered region such as EBNA1 1-120).
+    """
+    clean = str(ag_seq).replace("|", "")
+    n = max(1, len(clean))
+    pos = sum(c in "KR" for c in clean)
+    neg = sum(c in "DE" for c in clean)
+    ag_q_density = (pos - neg) / n
+    return round(float(-h3_net_charge * ag_q_density), 4)
+
+
+def _seq_identity(a: str, b: str, exact_len_only: bool = False) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) == len(b):
+        return sum(x == y for x, y in zip(a, b)) / len(a)
+    if exact_len_only:
+        return 0.0
+    return float(SequenceMatcher(None, a, b).ratio())
+
+
+def deduplicate_clonotypes(
+    df: pd.DataFrame,
+    cdrh3_identity: float = 0.85,
+    vh_identity: float = 0.80,
+    same_h3_len: bool = True,
+    count_col: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Deterministic greedy clonotype clustering on validated antibody rows (`name`, `vh_c`, `vl_c`).
+
+    Two clones are grouped into the same clonotype cluster when BOTH:
+      1. CDR-H3 sequence identity >= `cdrh3_identity` (exact length required if `same_h3_len=True`), and
+      2. Full VH identity >= `vh_identity` (prevents merging unrelated germlines sharing a short H3).
+
+    If `count_col` is provided (or one of `clone_count`, `cell_count`, `abundance`, `reads` is
+    present with valid numeric values), the highest-abundance clone seeds each cluster; otherwise
+    original input order is preserved.
+
+    Returns:
+      - `reps_df`: deduplicated representative rows with `clonotype_cluster_id`, `clonotype_size`,
+        and `cdrh3_len`.
+      - `full_map_df`: 1-to-1 cluster assignment table for all input clones (excludes raw VH/VL).
+    """
+    if not (0.0 <= cdrh3_identity <= 1.0):
+        raise ValueError(f"cdrh3_identity must be in [0, 1], got {cdrh3_identity}")
+    if not (0.0 <= vh_identity <= 1.0):
+        raise ValueError(f"vh_identity must be in [0, 1], got {vh_identity}")
+    for col in ("name", "vh_c", "vl_c"):
+        if col not in df.columns:
+            raise ValueError(f"deduplicate_clonotypes requires column '{col}'.")
+
+    work = df.reset_index(drop=True).copy()
+    if len(work) == 0:
+        empty_reps = work.copy()
+        empty_reps["clonotype_cluster_id"] = pd.Series(dtype=str)
+        empty_reps["clonotype_size"] = pd.Series(dtype=int)
+        empty_reps["cdrh3_len"] = pd.Series(dtype=int)
+        empty_map = pd.DataFrame(
+            columns=["name", "clonotype_cluster_id", "clonotype_rep", "clonotype_size", "is_clonotype_rep", "cdrh3_len", "polyreactivity_flags"]
+        )
+        return empty_reps, empty_map
+
+    active_count_col = None
+    if count_col is not None:
+        if count_col not in work.columns:
+            raise ValueError(f"Specified --clonotype_count_col '{count_col}' not found in input CSV.")
+        vals = pd.to_numeric(work[count_col], errors="coerce")
+        if vals.isna().any():
+            raise ValueError(f"Column '{count_col}' contains non-numeric or missing values.")
+        active_count_col = count_col
+    else:
+        for cand in ("clone_count", "cell_count", "abundance", "reads"):
+            if cand in work.columns:
+                vals = pd.to_numeric(work[cand], errors="coerce")
+                if not vals.isna().any():
+                    active_count_col = cand
+                    break
+
+    n = len(work)
+    if active_count_col is not None:
+        counts = pd.to_numeric(work[active_count_col]).to_numpy(dtype=float)
+        # Stable sort: descending count, tie-break by original input order
+        order = sorted(range(n), key=lambda i: (-counts[i], i))
+    else:
+        order = list(range(n))
+
+    h3_seqs = [extract_cdr3_seq(s, is_heavy=True) for s in work["vh_c"].tolist()]
+    vh_seqs = work["vh_c"].tolist()
+    vl_seqs = work["vl_c"].tolist()
+    names = work["name"].astype(str).tolist()
+    physchems = [compute_cdr_physchem(h, l) for h, l in zip(vh_seqs, vl_seqs)]
+
+    clusters: list[dict] = []  # {"rep_idx": int, "members": list[int]}
+    row_to_cid = [""] * n
+    row_to_rep = [""] * n
+    row_is_rep = [False] * n
+
+    for idx in order:
+        h3 = h3_seqs[idx]
+        vh = vh_seqs[idx]
+        matched_ci = None
+        for ci, cl in enumerate(clusters):
+            ridx = cl["rep_idx"]
+            if _seq_identity(h3, h3_seqs[ridx], exact_len_only=same_h3_len) >= cdrh3_identity:
+                if _seq_identity(vh, vh_seqs[ridx], exact_len_only=False) >= vh_identity:
+                    matched_ci = ci
+                    break
+        if matched_ci is None:
+            matched_ci = len(clusters)
+            clusters.append({"rep_idx": idx, "members": [idx]})
+            row_is_rep[idx] = True
+        else:
+            clusters[matched_ci]["members"].append(idx)
+        cid = f"CL{matched_ci + 1:04d}"
+        row_to_cid[idx] = cid
+        row_to_rep[idx] = names[clusters[matched_ci]["rep_idx"]]
+
+    cid_to_size = {f"CL{ci + 1:04d}": len(cl["members"]) for ci, cl in enumerate(clusters)}
+    row_sizes = [cid_to_size[c] for c in row_to_cid]
+
+    full_map_df = pd.DataFrame({
+        "name": names,
+        "clonotype_cluster_id": row_to_cid,
+        "clonotype_rep": row_to_rep,
+        "clonotype_size": row_sizes,
+        "is_clonotype_rep": row_is_rep,
+        "cdrh3_len": [p["cdrh3_len"] for p in physchems],
+        "polyreactivity_flags": [p["polyreactivity_flags"] for p in physchems],
+    })
+    if active_count_col is not None:
+        full_map_df[active_count_col] = work[active_count_col].values
+
+    rep_indices = [cl["rep_idx"] for cl in clusters]
+    # Restore original relative order among selected representatives (unless abundance-sorted)
+    if active_count_col is None:
+        rep_indices = sorted(rep_indices)
+    reps_df = work.iloc[rep_indices].copy().reset_index(drop=True)
+    reps_df["clonotype_cluster_id"] = [row_to_cid[i] for i in rep_indices]
+    reps_df["clonotype_size"] = [row_sizes[i] for i in rep_indices]
+    reps_df["cdrh3_len"] = [physchems[i]["cdrh3_len"] for i in rep_indices]
+    return reps_df, full_map_df

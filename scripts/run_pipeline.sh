@@ -35,6 +35,15 @@ GFP_DECOY=0
 WITH_CHAI1=0
 USE_PROD=0
 SKIP_STAGE1=0
+DEDUP_CLONOTYPES=0
+CLONO_H3_ID="0.85"
+CLONO_VH_ID="0.80"
+CLONO_COUNT_COL=""
+IDR_WINDOW_SCAN=0
+IDR_WIN_SIZE="60"
+IDR_WIN_STRIDE="20"
+RANK_BY="hybrid"
+NO_BG_MARGIN=0
 NO_KERNELS=1
 DRY_RUN=0
 
@@ -56,6 +65,15 @@ while [[ $# -gt 0 ]]; do
     --with_chai1) WITH_CHAI1=1; shift ;;
     --use_prod) USE_PROD=1; shift ;;
     --skip_stage1) SKIP_STAGE1=1; shift ;;
+    --dedup_clonotypes) DEDUP_CLONOTYPES=1; shift ;;
+    --clonotype_h3_id) CLONO_H3_ID="$2"; shift 2 ;;
+    --clonotype_vh_id) CLONO_VH_ID="$2"; shift 2 ;;
+    --clonotype_count_col) CLONO_COUNT_COL="$2"; shift 2 ;;
+    --idr_window_scan) IDR_WINDOW_SCAN=1; shift ;;
+    --idr_win_size) IDR_WIN_SIZE="$2"; shift 2 ;;
+    --idr_win_stride) IDR_WIN_STRIDE="$2"; shift 2 ;;
+    --rank_by) RANK_BY="$2"; shift 2 ;;
+    --no_bg_margin) NO_BG_MARGIN=1; shift ;;
     --use_msa_server) USE_MSA_SERVER=1; shift ;;
     --no_msa_server) USE_MSA_SERVER=0; shift ;;
     --use_kernels) NO_KERNELS=0; shift ;;
@@ -65,7 +83,11 @@ while [[ $# -gt 0 ]]; do
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
       echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
-      echo "       [--use_prod] [--skip_stage1] [--use_msa_server | --no_msa_server]"
+      echo "       [--use_prod] [--skip_stage1] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
+      echo "       [--clonotype_vh_id 0.80] [--clonotype_count_col COL]"
+      echo "       [--idr_window_scan] [--idr_win_size 60] [--idr_win_stride 20]"
+      echo "       [--rank_by hybrid|rel_margin|bg_rel_margin|idr_win_dual_bg_margin|idr_win_dual_max]"
+      echo "       [--no_bg_margin] [--use_msa_server | --no_msa_server]"
       echo "       [--use_kernels] [--dry_run]"
       echo "Note:  Remote MSA is OFF by default so private sequences are not sent externally."
       echo "       Pass --use_msa_server to allow Boltz-2.2.1 to submit query sequences to its"
@@ -121,6 +143,15 @@ else
 fi
 if [[ "$USE_PROD" == "1" ]]; then S1_ARGS+=(--use_prod); fi
 if [[ "$SKIP_STAGE1" == "1" ]]; then S1_ARGS+=(--skip_stage1); fi
+if [[ "$DEDUP_CLONOTYPES" == "1" ]]; then
+  S1_ARGS+=(--dedup_clonotypes --clonotype_h3_id "$CLONO_H3_ID" --clonotype_vh_id "$CLONO_VH_ID")
+  if [[ -n "$CLONO_COUNT_COL" ]]; then S1_ARGS+=(--clonotype_count_col "$CLONO_COUNT_COL"); fi
+fi
+if [[ "$IDR_WINDOW_SCAN" == "1" ]]; then
+  S1_ARGS+=(--idr_window_scan --idr_win_size "$IDR_WIN_SIZE" --idr_win_stride "$IDR_WIN_STRIDE")
+fi
+if [[ "$RANK_BY" != "hybrid" ]]; then S1_ARGS+=(--rank_by "$RANK_BY"); fi
+if [[ "$NO_BG_MARGIN" == "1" ]]; then S1_ARGS+=(--no_bg_margin); fi
 if [[ "$DUAL_TPL" == "1" ]]; then S1_ARGS+=(--dual_template_mode); fi
 if [[ "$ADD_NGLYCANS" == "1" ]]; then S1_ARGS+=(--add_nglycans); fi
 if [[ "$GFP_DECOY" == "1" ]]; then S1_ARGS+=(--emit_decoy_gfp); fi

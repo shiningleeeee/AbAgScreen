@@ -90,13 +90,14 @@ bash scripts/run_pipeline.sh \
 
 | Scenario | Recommended flags | Primary outputs |
 |---|---|---|
-| Standard binder screening (folded domains) | Default protein-only Boltz-2 + `--emit_decoy_gfp` | `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `n_ge_060`, `min_sym_pae_best` |
+| Standard binder screening (folded domains) | Default protein-only Boltz-2 (`3` recycles, `75` steps, `4` samples) + `--emit_decoy_gfp` | `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `n_ge_060`, `min_sym_pae_best` |
+| Medium-scale libraries (100–500 BCRs) | `--dedup_clonotypes` (`--clonotype_h3_id 0.85`) -> full-quality Stage-2 on representatives | `*_clonotypes.csv`, `clonotype_cluster_id`, `clonotype_size` |
 | Conditional epitope mapping (known binders) | `--skip_stage1` (+ `--with_chai1` / `--add_nglycans` as needed) | 3D `<5 Å` contacts, `pose_jaccard`, `cdr_frac_best` |
 | Dual-model cross-checking | `--with_chai1` (`scripts/run_pipeline.sh`) | `fusion_status`, `dual_panel_rank_50_50`, `agreement_flag` |
 | Flexible quaternary complexes (`EBV_gH_gL_gp42`) | `--dual_template_mode` (`--dual_template` in wrapper) | Un-templated and apo-templated poses side by side |
 | Heavily glycosylated epitope mapping (`EBV_gp350`) | `--add_nglycans` and/or Chai-1 v2 | 3D `<5 Å` contacts (use protein-only runs for binary ranking) |
 | Oligomeric crown / inter-protomer epitopes | `CHIKV_E2_AB_trimer`, `EBV_gB_D34_trimer`, `EBV_gB_D1_trimer` | Contacts across symmetric chains `C/D/E` |
-| Intrinsically disordered segments (`EBV_EBNA1_1_120`) | Match truncated construct in Stage 1 | `hybrid_*`, `rel_margin_*`, `n_polar_35_mean` |
+| Intrinsically disordered segments (`EBV_EBNA1_1_120`) | Stage 1 on truncated IDR + `--idr_window_scan` (`--rank_by idr_win_dual_bg_margin`) | `idr_best_win_*`, `idr_win_dual_bg_margin_*`, `bg_rel_margin_*`, `polyreactivity_flags`, `n_polar_35_mean` |
 
 ---
 
@@ -120,6 +121,7 @@ Stage-1 splits control sequence identity (`C3`: `<40%` antigen, `<85%` antibody)
 
   *AbSci denominators & MMseqs2 (`-s 7.5, qcov ≥ 0.3`) antigen homology vs `train_pos_strict`: `azgp1-a` (`n = 95`, `83/12`, max id `0.397`), `chi3l2` (`n = 187`, `66/121`, no MMseqs2 hit — previously stored as `0.0`), `il36ra` (`n = 187`, `73/114`, max id `1.000`, seen antigen). Neither hybrid exceeds standalone `MultiSAAI-MC v3` on `TestC3`.*
 - **Sequence-only antibody-conditioned epitope check**: Across 230 unseen structures, tested sequence models showed `Δ ≈ 0.000` between matched and mismatched antibodies on the same antigen (`0.6650 vs 0.6662` SAbDab C3; `0.6269 vs 0.6267` EBV/CHIKV), motivating Stage-2 3D co-folding.
+- **Stage-1 inference diagnostics (`v0.2.2`)**: Every Stage-1 run emits zero-GPU CDR physicochemical descriptors and advisory `polyreactivity_flags` (`LONG_AROM_H3`, `HIGH_POS_CHARGE`, `HIGH_HYDRO_H3`; informational only, never hard-filtered) plus fixed cross-family background margins (`bg_rel_margin_*`, computed even for single-target queries; opt out via `--no_bg_margin`). Raw `hybrid_*` ranking remains the default because background subtraction is target-dependent (e.g., lifting `AbBD/1n8z` `0.681 -> 0.903` and `AbSci/azgp1-a` `0.480 -> 0.560`, while lowering `AbSci/chi3l2` `0.870 -> 0.757` and `SAbC3` `0.659 -> 0.629`). Use `--rank_by bg_rel_margin` or `--idr_window_scan` explicitly when screening disordered regions or checking broadly sticky CDR-H3 baselines.
 
 ### Stage 2 (Boltz-2.2.1 vs Chai-1 v2 on `GRAND_52`)
 

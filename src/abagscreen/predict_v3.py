@@ -34,18 +34,44 @@ import numpy as np
 import pandas as pd
 try:
     from . import __version__ as PACKAGE_VERSION
-    from .features import compute_antibody_bio, compute_antigen_chain_bio, annotate_cdr_approx
+    from .features import (
+        annotate_cdr_approx,
+        compute_antibody_bio,
+        compute_antigen_chain_bio,
+        compute_cdr_physchem,
+        compute_charge_complementarity,
+        deduplicate_clonotypes,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from __init__ import __version__ as PACKAGE_VERSION
     except ImportError:
-        PACKAGE_VERSION = "0.2.1"
-    from features import compute_antibody_bio, compute_antigen_chain_bio, annotate_cdr_approx
+        PACKAGE_VERSION = "0.2.2"
+    from features import (
+        annotate_cdr_approx,
+        compute_antibody_bio,
+        compute_antigen_chain_bio,
+        compute_cdr_physchem,
+        compute_charge_complementarity,
+        deduplicate_clonotypes,
+    )
 
 CHAIN_GAP = 3
 DEFAULT_REF_JSON_REL = "data/processed/reference_viral_antigens.json"
-ID_STR_COLUMNS = ("name", "job_id", "panel", "base_panel", "template_mode", "ab_key", "input_name", "input_digest")
+ID_STR_COLUMNS = (
+    "name", "job_id", "panel", "base_panel", "template_mode",
+    "ab_key", "input_name", "input_digest", "clonotype_cluster_id", "clonotype_rep",
+)
+CANONICAL_BG_KEYS = (
+    "CHIKV_E3_E2_E1",
+    "EBV_gB",
+    "EBV_gH_gL_gp42",
+    "EBV_gp42",
+    "EBV_gp350",
+    "EBV_EBNA1_DBD",
+)
+STAGE1_RANK_CHOICES = ("hybrid", "rel_margin", "bg_rel_margin", "idr_win_dual_bg_margin", "idr_win_dual_max")
 AA_ALLOWED = set("ACDEFGHIKLMNPQRSTVWYX")
 AA3 = {
     "ALA":"A","CYS":"C","ASP":"D","GLU":"E","PHE":"F","GLY":"G","HIS":"H",
@@ -203,6 +229,149 @@ def _extract_gfp_seq(gfp_cif: Path) -> str:
     import gemmi
     st = gemmi.read_structure(str(gfp_cif))
     return "".join(AA3[r.name.upper()] for r in st[0]["A"].get_polymer() if r.name.upper() in AA3)
+
+
+def _antigen_family_group(key: str) -> tuple[str, str]:
+    """Return `(virus_family, protein_group)` for reference antigen keys to avoid self-leakage in background panels."""
+    u = str(key).upper()
+    if u.startswith("CHIKV"):
+        return ("CHIKV", "CHIKV_SPIKE")
+    if u.startswith("EBV_EBNA1"):
+        return ("EBV", "EBV_EBNA1")
+    if u.startswith("EBV_GB"):
+        return ("EBV", "EBV_GB")
+    if u.startswith("EBV_GH_GL"):
+        return ("EBV", "EBV_GH_GL")
+    if u.startswith("EBV_GP42"):
+        return ("EBV", "EBV_GP42")
+    if u.startswith("EBV_GP350"):
+        return ("EBV", "EBV_GP350")
+    return ("OTHER", u)
+
+
+def select_background_antigens(
+    target_keys: list[str],
+    target_seqs: dict[str, str],
+    ref_d: dict[str, str],
+    gfp_seq: str | None = None,
+    bg_panel_json: Path | None = None,
+    max_bg: int = 6,
+) -> dict[str, str]:
+    """Select an unrelated fixed background antigen panel for antibody baseline debiasing (`bg_rel_margin`).
+
+    Prioritizes GFP (1EMA) and cross-family antigens whose sequences and protein groups do not
+    overlap any queried target, ensuring single-target runs still receive a debiased margin column.
+    """
+    queried_chains = {c for s in target_seqs.values() for c in str(s).split("|") if c}
+    queried_full = set(target_seqs.values())
+    queried_viruses = {_antigen_family_group(k)[0] for k in target_keys}
+    queried_prots = {_antigen_family_group(k)[1] for k in target_keys}
+    # If gH_gL_gp42 is queried, also exclude gp42 and gH_gL from background
+    if any("GH_GL_GP42" in str(k).upper() for k in target_keys):
+        queried_prots.update({"EBV_GH_GL", "EBV_GP42"})
+
+    def _overlaps_query(seq_str: str) -> bool:
+        if seq_str in queried_full:
+            return True
+        cand_chs = [c for c in str(seq_str).split("|") if c]
+        for cc in cand_chs:
+            if cc in queried_chains:
+                return True
+            for qc in queried_chains:
+                if len(cc) >= 30 and len(qc) >= 30 and (cc in qc or qc in cc):
+                    return True
+        return False
+
+    if bg_panel_json is not None:
+        raw_bg = json.loads(Path(bg_panel_json).read_text(encoding="utf-8"))
+        if not isinstance(raw_bg, dict):
+            raise ValueError(f"--bg_panel_json {bg_panel_json} must map antigen names to amino-acid sequences.")
+        selected = {}
+        for k, v in raw_bg.items():
+            cleaned = "|".join(clean_seq(c) for c in str(v).split("|") if str(c).strip())
+            if not _overlaps_query(cleaned):
+                selected[str(k)] = cleaned
+        return selected
+
+    selected: dict[str, str] = {}
+    if gfp_seq and not _overlaps_query(gfp_seq):
+        selected["BG_GFP_1EMA"] = gfp_seq
+
+    # Tier 1: canonical reference targets from a DIFFERENT virus family
+    # Tier 2: canonical reference targets from a DIFFERENT protein group
+    # Tier 3: any other non-overlapping key in ref_d (e.g., custom --ref_json)
+    ordered_keys = [k for k in CANONICAL_BG_KEYS if k in ref_d] + [
+        k for k in sorted(ref_d.keys()) if k not in CANONICAL_BG_KEYS
+    ]
+    for tier in (1, 2, 3):
+        for k in ordered_keys:
+            if len(selected) >= max_bg:
+                break
+            if k in selected or k in target_keys:
+                continue
+            v_fam, p_grp = _antigen_family_group(k)
+            if p_grp in queried_prots:
+                continue
+            if tier == 1 and (k not in CANONICAL_BG_KEYS or v_fam in queried_viruses):
+                continue
+            if tier == 2 and k not in CANONICAL_BG_KEYS:
+                continue
+            seq_s = ref_d[k]
+            if _overlaps_query(seq_s):
+                continue
+            selected[k] = seq_s
+    return selected
+
+
+def build_idr_windows(ag_seq: str, win_size: int = 60, stride: int = 20) -> list[tuple[str, str]]:
+    """Split each antigen chain into overlapping sliding windows for disordered-region Stage-1 scanning."""
+    if win_size < 10:
+        raise ValueError(f"--idr_win_size must be >= 10, got {win_size}")
+    if stride < 1:
+        raise ValueError(f"--idr_win_stride must be >= 1, got {stride}")
+    windows: list[tuple[str, str]] = []
+    for ci, ch in enumerate(str(ag_seq).split("|")):
+        L = len(ch)
+        if L == 0:
+            continue
+        if L <= win_size:
+            windows.append((f"c{ci}_1_{L}", ch))
+            continue
+        starts = list(range(0, max(1, L - win_size + 1), stride))
+        if starts[-1] + win_size < L:
+            starts.append(L - win_size)
+        for st in starts:
+            en = min(L, st + win_size)
+            windows.append((f"c{ci}_{st + 1}_{en}", ch[st:en]))
+    return windows
+
+
+def resolve_stage1_rank_col(
+    rank_by: str,
+    tk: str,
+    columns: list[str],
+    probe_col: str | None = None,
+) -> str:
+    """Resolve the Stage-1 ranking column for target `tk` without silent fallback on missing columns."""
+    if rank_by not in STAGE1_RANK_CHOICES:
+        raise ValueError(f"Unsupported --rank_by '{rank_by}'; expected one of {STAGE1_RANK_CHOICES}.")
+    if rank_by == "hybrid" and probe_col and probe_col in columns:
+        return probe_col
+    col_map = {
+        "hybrid": f"hybrid_{tk}",
+        "rel_margin": f"rel_margin_{tk}",
+        "bg_rel_margin": f"bg_rel_margin_{tk}",
+        "idr_win_dual_bg_margin": f"idr_win_dual_bg_margin_{tk}",
+        "idr_win_dual_max": f"idr_win_dual_max_{tk}",
+    }
+    col = col_map[rank_by]
+    if col not in columns:
+        raise ValueError(
+            f"Requested --rank_by '{rank_by}' requires column '{col}', which is unavailable "
+            f"(e.g., use >=2 targets for rel_margin, omit --no_bg_margin for bg_rel_margin, "
+            f"or pass --idr_window_scan for idr_win_*)."
+        )
+    return col
 
 
 POS_SALT_ATOMS = {"LYS": {"NZ"}, "ARG": {"NH1", "NH2", "NE"}}
@@ -1170,6 +1339,28 @@ def main():
                     help="Path to a few-shot L2 linear probe .pkl exported by finetune_fewshot.py")
     ap.add_argument("--skip_stage1", action="store_true",
                     help="Skip Stage-1 sequence scoring (e.g., for known binders) and directly emit Stage-2 inputs")
+    ap.add_argument("--dedup_clonotypes", action="store_true",
+                    help="Cluster input antibodies into clonotypes (CDR-H3 + VH identity) and run Stage 1/2 on one representative per cluster")
+    ap.add_argument("--clonotype_h3_id", type=float, default=0.85,
+                    help="Minimum CDR-H3 sequence identity for --dedup_clonotypes (default 0.85)")
+    ap.add_argument("--clonotype_vh_id", type=float, default=0.80,
+                    help="Minimum full VH sequence identity for --dedup_clonotypes (default 0.80)")
+    ap.add_argument("--clonotype_allow_len_diff", action="store_true",
+                    help="Allow CDR-H3 length differences during --dedup_clonotypes clustering")
+    ap.add_argument("--clonotype_count_col", default=None,
+                    help="Optional numeric abundance column used to pick the most expanded representative per clonotype")
+    ap.add_argument("--no_bg_margin", action="store_true",
+                    help="Disable fixed cross-family background panel baseline debiasing (bg_rel_margin_*) in Stage 1")
+    ap.add_argument("--bg_panel_json", default=None,
+                    help="Optional JSON mapping custom background antigen names to sequences for bg_rel_margin_*")
+    ap.add_argument("--idr_window_scan", action="store_true",
+                    help="Enable sliding-window Stage-1 scan for intrinsically disordered regions (e.g., EBV_EBNA1_1_120)")
+    ap.add_argument("--idr_win_size", type=int, default=60,
+                    help="Sliding window length (aa) for --idr_window_scan (default 60)")
+    ap.add_argument("--idr_win_stride", type=int, default=20,
+                    help="Sliding window stride (aa) for --idr_window_scan (default 20)")
+    ap.add_argument("--rank_by", default="hybrid", choices=STAGE1_RANK_CHOICES,
+                    help="Stage-1 column used for --top_k selection (default: hybrid; alternatives: rel_margin, bg_rel_margin, idr_win_dual_bg_margin, idr_win_dual_max)")
     ap.add_argument("--w_msmc", type=float, default=0.45)
     ap.add_argument("--out", default="results/stage1_v3_scores.csv")
     ap.add_argument("--emit_boltz_dir", default=None, help="Emit Boltz-2 YAMLs for top-K Stage-1 hits per target")
@@ -1232,19 +1423,53 @@ def main():
 
     df = validate_antibody_dataframe(_read_csv_preserve_ids(Path(args.input)), source=str(args.input))
     name_to_slug = validate_unique_job_names(df["name"].tolist(), source=str(args.input))
+    ref_d: dict[str, str] = {}
+    try:
+        ref_d = json.loads(resolve_ref_json(args.ref_json).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not args.custom_ag:
+            raise
     if args.custom_ag:
         tmap = {"custom_ag": "|".join(clean_seq(c) for c in args.custom_ag.split("|") if str(c).strip())}
     else:
-        ref_d = json.loads(resolve_ref_json(args.ref_json).read_text(encoding="utf-8"))
         missing_t = [k for k in args.targets if k not in ref_d]
         if missing_t:
             raise KeyError(f"Unknown target key(s): {missing_t}. Run --list_targets to see built-in keys.")
         tmap = {k: ref_d[k] for k in args.targets}
 
+    if args.dedup_clonotypes:
+        n_before = len(df)
+        reps_df, clono_map = deduplicate_clonotypes(
+            df,
+            cdrh3_identity=args.clonotype_h3_id,
+            vh_identity=args.clonotype_vh_id,
+            same_h3_len=(not args.clonotype_allow_len_diff),
+            count_col=args.clonotype_count_col,
+        )
+        if args.skip_stage1 and args.out == "results/stage1_v3_scores.csv" and (args.emit_boltz_dir or args.emit_chai1_dir):
+            base_dir = Path(args.emit_boltz_dir or args.emit_chai1_dir).parent
+            clono_out = base_dir / "clonotypes.csv"
+        else:
+            out_p = Path(args.out)
+            clono_out = out_p.with_name(out_p.stem + "_clonotypes.csv")
+        clono_out.parent.mkdir(parents=True, exist_ok=True)
+        clono_map.to_csv(clono_out, index=False)
+        df = reps_df
+        name_to_slug = validate_unique_job_names(df["name"].tolist(), source=str(args.input))
+        print(
+            f"Clonotype deduplication (--dedup_clonotypes, h3_id>={args.clonotype_h3_id:.2f}, "
+            f"vh_id>={args.clonotype_vh_id:.2f}): {n_before} -> {len(df)} representatives | map -> {clono_out}"
+        )
+
+    has_clono = "clonotype_cluster_id" in df.columns and "clonotype_size" in df.columns
     if args.skip_stage1:
         if not (args.emit_boltz_dir or args.emit_chai1_dir):
             raise ValueError("--skip_stage1 requires --emit_boltz_dir and/or --emit_chai1_dir.")
-        out_df = pd.DataFrame({"name": df["name"], "vh": df["vh_c"], "vl": df["vl_c"]})
+        out_cols = {"name": df["name"], "vh": df["vh_c"], "vl": df["vl_c"]}
+        if has_clono:
+            out_cols["clonotype_cluster_id"] = df["clonotype_cluster_id"]
+            out_cols["clonotype_size"] = df["clonotype_size"]
+        out_df = pd.DataFrame(out_cols)
         rank_cols = {tk: None for tk in tmap}
         print(f"Skipping Stage-1 sequence scoring (--skip_stage1); preparing Stage-2 inputs for {len(out_df)} candidate(s).")
     else:
@@ -1259,9 +1484,41 @@ def main():
 
         probe_bundle = load_custom_probe_pkl(Path(args.custom_probe_pkl)) if args.custom_probe_pkl else None
         pairs = list(zip(df["vh_c"], df["vl_c"]))
+
+        # Select fixed cross-family background panel (for single-target & multi-target debiasing)
+        bg_map: dict[str, str] = {}
+        if not args.no_bg_margin:
+            gfp_seq = None
+            try:
+                tdir_bg = _resolve_template_dir(args.template_dir)
+                gfp_cif = tdir_bg / "decoy_gfp_1ema_apo.cif"
+                if gfp_cif.exists():
+                    gfp_seq = _extract_gfp_seq(gfp_cif)
+            except Exception:
+                gfp_seq = None
+            bg_map = select_background_antigens(
+                list(tmap.keys()),
+                tmap,
+                ref_d,
+                gfp_seq=gfp_seq,
+                bg_panel_json=Path(args.bg_panel_json) if args.bg_panel_json else None,
+            )
+
+        # Optional sliding-window sequences for disordered-region (IDR) Stage-1 scanning
+        idr_win_map: dict[str, list[tuple[str, str]]] = {}
+        if args.idr_window_scan:
+            for tk, astr in tmap.items():
+                idr_win_map[tk] = build_idr_windows(astr, win_size=args.idr_win_size, stride=args.idr_win_stride)
+
         ag_chains = [c for s in tmap.values() for c in s.split("|")]
-        print(f"Stage-1 embedding {len(df)} antibodies (paired IgBert + ESM-2 650M) & {len(set(ag_chains))} unique antigen chains...")
-        esm = embed_esm2(df["vh_c"].tolist() + df["vl_c"].tolist() + ag_chains, args.device)
+        bg_chains = [c for s in bg_map.values() for c in s.split("|")]
+        win_chains = [wseq for wins in idr_win_map.values() for _, wseq in wins]
+        all_ag_chains = list(dict.fromkeys(ag_chains + bg_chains + win_chains))
+        print(
+            f"Stage-1 embedding {len(df)} antibodies (paired IgBert + ESM-2 650M) & "
+            f"{len(all_ag_chains)} unique antigen/background/window chains..."
+        )
+        esm = embed_esm2(df["vh_c"].tolist() + df["vl_c"].tolist() + all_ag_chains, args.device)
         igb = embed_paired_igbert(pairs, args.device)
 
         ms_ckpts = sorted(Path(args.checkpoint_dir).glob("v3_msmc_fam_full_seed*.pt"))
@@ -1294,6 +1551,8 @@ def main():
         if args.use_prod and any(t.startswith(("EBV_EBNA1", "EBV_gB")) for t in tmap):
             print("  [NOTE] For small-N targets (EBNA1, gB), also compare zero-shot (omit --use_prod).")
         print(f"Loaded Stage-1 ensemble [{mode_tag}]: {len(ms_models)}x MultiSAAI-MC v3 (w={args.w_msmc}) + {len(du_models)}x CDR-DualEncoder v3 (w={1-args.w_msmc:.2f})")
+        if bg_map:
+            print(f"  Background debiasing panel ({len(bg_map)} antigens): {', '.join(bg_map.keys())}")
 
         def cdr_mean(arr, seq, is_h):
             c = annotate_cdr_approx(seq, is_h)
@@ -1301,8 +1560,7 @@ def main():
             af = arr.astype(np.float32)
             return (af * w[:,None]).sum(0)/w.sum() if w.sum() > 0 else af.mean(0)
 
-        ag_pack = {}
-        for tk, astr in tmap.items():
+        def _pack_ag(astr: str):
             chs_raw = astr.split("|")
             chs = [chs_raw[0]] if (len(chs_raw) > 1 and len(set(chs_raw)) == 1) else chs_raw
             tot = sum(len(c) for c in chs) + CHAIN_GAP * max(0, len(chs) - 1)
@@ -1319,12 +1577,31 @@ def main():
                 cur += L + CHAIN_GAP
             ws = np.array([len(c) for c in chs], np.float32)
             ag_m = (np.stack([esm[c].astype(np.float32).mean(0) for c in chs]) * ws[:,None]).sum(0) / ws.sum()
-            ag_pack[tk] = (
+            return (
                 torch.from_numpy(at).to(args.device),
                 torch.from_numpy(am).to(args.device),
                 torch.from_numpy(asub).to(args.device),
                 torch.from_numpy(ag_m[None]).to(args.device),
             )
+
+        ag_pack = {tk: _pack_ag(astr) for tk, astr in tmap.items()}
+        bg_pack = {bk: _pack_ag(bstr) for bk, bstr in bg_map.items()}
+        win_pack = {
+            tk: [(wname, wseq, _pack_ag(wseq)) for wname, wseq in wins]
+            for tk, wins in idr_win_map.items()
+        }
+
+        def _score_one(vht, vhm, vhct, vlt, vlm, vlct, ab_vt, packed_ag):
+            agt, agm, ags, ag_vt = packed_ag
+            pm_l = []
+            for m in ms_models:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(args.device == "cuda")):
+                    lg = m(vht, vhm, vhct, vlt, vlm, vlct, agt, agm, ags)[0]
+                pm_l.append(float(torch.sigmoid(lg.float()).item()))
+            pd_l = [float(torch.sigmoid(m(ab_vt, ag_vt)[0]).item()) for m in du_models]
+            pm, pd_ = float(np.mean(pm_l)), float(np.mean(pd_l))
+            hv = args.w_msmc * pm + (1 - args.w_msmc) * pd_
+            return hv, pm, pd_
 
         rows, ab_vec_list = [], []
         for r in df.itertuples():
@@ -1349,18 +1626,24 @@ def main():
             ab_vec_list.append(ab_vec)
             ab_vt = torch.from_numpy(ab_vec[None]).to(args.device)
 
+            physchem = compute_cdr_physchem(vh, vl)
             rec = {"name": r.name, "vh": vh, "vl": vl}
-            hybs = {}
-            for tk, (agt, agm, ags, ag_vt) in ag_pack.items():
-                pm_l = []
-                for m in ms_models:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(args.device == "cuda")):
-                        lg = m(vht, vhm, vhct, vlt, vlm, vlct, agt, agm, ags)[0]
-                    pm_l.append(float(torch.sigmoid(lg.float()).item()))
-                pd_l = [float(torch.sigmoid(m(ab_vt, ag_vt)[0]).item()) for m in du_models]
-                pm, pd_ = float(np.mean(pm_l)), float(np.mean(pd_l))
-                hv = args.w_msmc * pm + (1 - args.w_msmc) * pd_
+            if has_clono:
+                rec["clonotype_cluster_id"] = str(r.clonotype_cluster_id)
+                rec["clonotype_size"] = int(r.clonotype_size)
+            rec.update({
+                "cdrh3_len": physchem["cdrh3_len"],
+                "cdrh3_net_charge": physchem["cdrh3_net_charge"],
+                "cdrh3_arom_frac": physchem["cdrh3_arom_frac"],
+                "cdrh3_hydro_frac": physchem["cdrh3_hydro_frac"],
+                "polyreactivity_flags": physchem["polyreactivity_flags"],
+            })
+
+            hybs, duals = {}, {}
+            for tk, pack_t in ag_pack.items():
+                hv, pm, pd_ = _score_one(vht, vhm, vhct, vlt, vlm, vlct, ab_vt, pack_t)
                 hybs[tk] = hv
+                duals[tk] = pd_
                 rec[f"hybrid_{tk}"] = round(hv, 4)
                 rec[f"msmc_{tk}"] = round(pm, 4)
                 rec[f"dual_{tk}"] = round(pd_, 4)
@@ -1369,17 +1652,53 @@ def main():
                 for tk, hv in hybs.items():
                     others = [v for k2, v in hybs.items() if k2 != tk]
                     rec[f"rel_margin_{tk}"] = round(hv - float(np.mean(others)), 4)
+
+            bg_hyb_mean, bg_dual_mean = None, None
+            if bg_pack:
+                bg_hs, bg_ds = [], []
+                for pack_b in bg_pack.values():
+                    bh, _, bd_ = _score_one(vht, vhm, vhct, vlt, vlm, vlct, ab_vt, pack_b)
+                    bg_hs.append(bh)
+                    bg_ds.append(bd_)
+                bg_hyb_mean = float(np.mean(bg_hs))
+                bg_dual_mean = float(np.mean(bg_ds))
+                rec["bg_baseline_hyb"] = round(bg_hyb_mean, 4)
+                rec["bg_baseline_dual"] = round(bg_dual_mean, 4)
+                for tk in tmap:
+                    rec[f"bg_rel_margin_{tk}"] = round(hybs[tk] - bg_hyb_mean, 4)
+                    rec[f"bg_dual_rel_margin_{tk}"] = round(duals[tk] - bg_dual_mean, 4)
+
+            if win_pack:
+                for tk, w_entries in win_pack.items():
+                    best_wname, best_wseq = "", ""
+                    best_du, best_hy = -1e9, -1e9
+                    for wname, wseq, pack_w in w_entries:
+                        wh, _, wd = _score_one(vht, vhm, vhct, vlt, vlm, vlct, ab_vt, pack_w)
+                        if wd > best_du:
+                            best_du = wd
+                            best_wname = wname
+                            best_wseq = wseq
+                        if wh > best_hy:
+                            best_hy = wh
+                    rec[f"idr_best_win_{tk}"] = best_wname
+                    rec[f"idr_win_dual_max_{tk}"] = round(float(best_du), 4)
+                    rec[f"idr_win_hyb_max_{tk}"] = round(float(best_hy), 4)
+                    if bg_dual_mean is not None:
+                        rec[f"idr_win_dual_bg_margin_{tk}"] = round(float(best_du - bg_dual_mean), 4)
+                    rec[f"idr_win_charge_comp_{tk}"] = compute_charge_complementarity(
+                        physchem["cdrh3_net_charge"], best_wseq
+                    )
             rows.append(rec)
 
         out_df = pd.DataFrame(rows)
-        rank_cols = {tk: f"hybrid_{tk}" for tk in tmap}
+        probe_col_by_target: dict[str, str] = {}
         if probe_bundle is not None:
             p_scores = score_custom_probe(probe_bundle, np.stack(ab_vec_list))
             p_tgt = str(probe_bundle.get("target", "custom"))
             p_col = f"probe_{p_tgt}"
             out_df[p_col] = np.round(p_scores, 4)
             if p_tgt in tmap:
-                rank_cols[p_tgt] = p_col
+                probe_col_by_target[p_tgt] = p_col
                 print(f"Applied custom L2 probe '{args.custom_probe_pkl}' -> ranking target '{p_tgt}' by {p_col}.")
             else:
                 print(
@@ -1397,9 +1716,16 @@ def main():
                 other_z = np.delete(zmat, j, axis=1).mean(axis=1)
                 out_df[f"rel_z_{tk}"] = np.round(zmat[:, j] - other_z, 3)
 
+        rank_cols = {
+            tk: resolve_stage1_rank_col(
+                args.rank_by, tk, list(out_df.columns), probe_col=probe_col_by_target.get(tk)
+            )
+            for tk in tmap
+        }
+
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         out_df.drop(columns=["vh", "vl"]).to_csv(args.out, index=False)
-        print(f"Saved Stage-1 predictions -> {args.out}")
+        print(f"Saved Stage-1 predictions -> {args.out} (rank_by={args.rank_by})")
 
     def _select_top(tk: str) -> pd.DataFrame:
         rcol = rank_cols.get(tk)
@@ -1434,6 +1760,10 @@ def main():
             for r in top.itertuples():
                 raw_name = str(r.name)
                 safe = name_to_slug[raw_name]
+                clono_extra = (
+                    {"clonotype_cluster_id": str(r.clonotype_cluster_id), "clonotype_size": int(r.clonotype_size)}
+                    if has_clono else {}
+                )
                 if args.dual_template_mode and tpl_cif:
                     write_boltz_yaml(bd / f"{tk}_notpl__{safe}.yaml", r.vh, r.vl, astr, add_nglycans=args.add_nglycans)
                     write_boltz_yaml(
@@ -1452,12 +1782,12 @@ def main():
                     manifest_rows.append({
                         "job_id": f"{tk}_notpl__{safe}", "panel": f"{tk}_notpl", "base_panel": tk,
                         "template_mode": "notpl", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_notpl, "abagscreen_version": PACKAGE_VERSION,
+                        "input_digest": d_notpl, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
                     })
                     manifest_rows.append({
                         "job_id": f"{tk}_tpl__{safe}", "panel": f"{tk}_tpl", "base_panel": tk,
                         "template_mode": "tpl", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_tpl, "abagscreen_version": PACKAGE_VERSION,
+                        "input_digest": d_tpl, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
                     })
                     n_em += 2
                 else:
@@ -1474,7 +1804,7 @@ def main():
                     manifest_rows.append({
                         "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
                         "template_mode": "default", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_def, "abagscreen_version": PACKAGE_VERSION,
+                        "input_digest": d_def, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
                     })
                     n_em += 1
                 emitted_abs[safe] = (r.vh, r.vl)
@@ -1512,6 +1842,10 @@ def main():
             for r in _select_top(tk).itertuples():
                 raw_name = str(r.name)
                 safe = name_to_slug[raw_name]
+                clono_extra = (
+                    {"clonotype_cluster_id": str(r.clonotype_cluster_id), "clonotype_size": int(r.clonotype_size)}
+                    if has_clono else {}
+                )
                 write_chai1_fasta(cd / f"{tk}__{safe}.fasta", r.vh, r.vl, astr)
                 d_c1 = _compute_job_digest({
                     "version": PACKAGE_VERSION, "panel": tk, "vh": r.vh, "vl": r.vl, "ag": astr,
@@ -1519,7 +1853,7 @@ def main():
                 c1_manifest.append({
                     "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
                     "template_mode": "default", "ab_key": safe, "input_name": raw_name,
-                    "input_digest": d_c1, "abagscreen_version": PACKAGE_VERSION,
+                    "input_digest": d_c1, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
                 })
                 n_c1 += 1
         if c1_manifest and not manifest_rows:

@@ -10,7 +10,7 @@ import argparse, gc, hashlib, json, re, shutil, time
 from pathlib import Path
 import numpy as np, pandas as pd
 
-CHAI1_RUNNER_VERSION = "0.2.1"
+CHAI1_RUNNER_VERSION = "0.2.2"
 ID_STR_COLUMNS = ("job_id", "panel", "ab_key", "input_digest", "runner_version")
 
 

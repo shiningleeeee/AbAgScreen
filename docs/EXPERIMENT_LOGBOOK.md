@@ -199,3 +199,23 @@ All historical tables above (`results/tables/boltz2_grand52.csv`, `chai1_grand52
    - Per-row outer-join dual fusion cleanly supporting mixed normal + `--dual_template_mode` (`_notpl`/`_tpl`) panels in the same batch, single `job_id`, and out-of-manifest isolation (`*_out_of_manifest.csv`).
    - Chai-1 digest-gated resume (`input_digest` + `runner_version`) and out-of-batch stale row isolation (`*_stale_unlisted.csv`).
    - Privacy & integrity hardening: remote MSA (`--use_msa_server`) is opt-in (OFF by default in `run_pipeline.sh`), `--custom_ag` redacted in wrapper logs, `cv_oof_predictions.csv` omits raw sequences/extra columns by default, `.dockerignore` added, strict binary label check before `int` cast, `check_release.py` rejects missing manifests/partial/unlisted `.pt` files, `setup_envs.sh` exit code fixed, and reference JSON/apo templates bundled in `abagscreen.resources`.
+
+---
+
+## 12. Stage-1 Diagnostics, Architecture Ablations & Clonotype Deduplication (v0.2.2)
+
+1. **Inference-time background debiasing (`bg_rel_margin`) audit (public suites)**:
+   - Evaluated a fixed cross-family unrelated background panel against the shipped `v3` hybrid without retraining:
+     - `AbBD/1n8z (n=24)`: `0.6806 -> 0.9028 (+0.2222)`; `AbSci/azgp1-a (n=95)`: `0.4799 -> 0.5602 (+0.0803)`; `BG200/EBV_EBNA1_noGAr`: `0.8875 -> 0.8975`; `BG200/CHIKV_E3_E2_E1`: `0.5903 -> 0.5971`.
+     - Trade-offs on other targets: `AbSci/chi3l2 (n=187)`: `0.8700 -> 0.7566 (-0.1134)`; `TestC3 (n=1,166)`: `0.6075 -> 0.5967 (-0.0108)`; `SAbC3 (n=402)`: `0.6593 -> 0.6292 (-0.0301)`.
+   - Decision: emit `bg_rel_margin_*` and `bg_dual_rel_margin_*` alongside untouched raw `hybrid_*` columns (even for single-target runs), while keeping `--rank_by hybrid` as default and allowing explicit `--rank_by bg_rel_margin`.
+2. **Stage-1 architecture & loss ablations (public frozen suites; shipped `v3` weights retained)**:
+   - Evaluated local 36-aa antigen patch LogSumExp pooling (`PatchLSEDual`, 5 seeds), explicit CDR/patch biophysical features (`PatchLSE+Bio`, 3 seeds), and same-antigen experimental pairwise margin + antibody baseline variance penalties (`exp_rank=0.35, debias=0.15`), strictly selecting models on `ValC3`:
+     - Heavy pairwise oversampling on the 14 experimental training antigens (`exp_rank=0.35, debias=0.15`) overfit and degraded `SAbC3` (`-0.024`) and `AbSci` (`-0.08`); rejected.
+     - `0.45 MSMC v3 + 0.55 PatchLSE (5s)` lifted `TestC3` (`0.6075 -> 0.6115`) and `AbSci` (`0.7314 -> 0.7485`) but dipped on `AbBD` (`0.6562 -> 0.6333`).
+     - `0.45 MSMC v3 + 0.55 PatchLSE+Bio (3s)` lifted `TestC3` (`0.6258`), `SAbC3` (`0.6652`), and `BG200` (`0.5951`), but degraded fine-grained single-mutant discrimination on `AbBD/4fqi` (`AbBD` mean `0.4844`).
+   - Decision: because no 1D candidate outperformed the released `v3` hybrid unconditionally across all suites, the 13 released `v3` checkpoints remain unchanged.
+3. **Additive `v0.2.2` workflow features**:
+   - Zero-GPU CDR physicochemical descriptors and advisory `polyreactivity_flags` (`LONG_AROM_H3`, `HIGH_POS_CHARGE`, `HIGH_HYDRO_H3`) in Stage-1 outputs.
+   - Opt-in `--idr_window_scan` (`--idr_win_size 60 --idr_win_stride 20`) for intrinsically disordered antigen segments, reporting `idr_best_win_*`, `idr_win_dual_max_*`, `idr_win_dual_bg_margin_*`, and `idr_win_charge_comp_*`.
+   - Opt-in `--dedup_clonotypes` (`--clonotype_h3_id 0.85 --clonotype_vh_id 0.80`) greedy clonotype deduplication before Stage 1/2, writing a 1-to-1 `*_clonotypes.csv` map (no raw sequences) and carrying `clonotype_cluster_id` / `clonotype_size` into Stage-1 outputs and `stage2_manifest.csv`.
