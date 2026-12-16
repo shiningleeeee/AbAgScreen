@@ -36,6 +36,7 @@ try:
     from . import __version__ as PACKAGE_VERSION
     from .features import (
         annotate_cdr_approx,
+        apply_optional_fr4_repair,
         compute_antibody_bio,
         compute_antigen_chain_bio,
         compute_cdr_physchem,
@@ -47,9 +48,10 @@ except ImportError:
     try:
         from __init__ import __version__ as PACKAGE_VERSION
     except ImportError:
-        PACKAGE_VERSION = "0.2.2"
+        PACKAGE_VERSION = "0.2.3"
     from features import (
         annotate_cdr_approx,
+        apply_optional_fr4_repair,
         compute_antibody_bio,
         compute_antigen_chain_bio,
         compute_cdr_physchem,
@@ -772,8 +774,9 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         dec.reset_index().sort_values("ab_ag_iptm_mean", ascending=False).to_csv(decoy_csv, index=False)
         print(f"Detected {len(dec)} GFP decoy baselines -> saved to {decoy_csv}")
 
-    # Auxiliary within-panel physics rank blend (opt-in diagnostic column; ab_ag_iptm_best stays default sort)
+    # Auxiliary within-panel diagnostic rank blends (ab_ag_iptm_best stays default sort)
     df["phys_rank_eq3"] = np.nan
+    df["b2_rank_mean_pae"] = np.nan
     for pnl, idx in df.groupby("panel").groups.items():
         valid_idx = [
             i for i in idx
@@ -784,6 +787,15 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
             r_sb = np.round((rankdata(df.loc[valid_idx, "salt_bridges_best"]) - 0.5) / len(valid_idx), 10)
             r_gl = np.round((rankdata(-df.loc[valid_idx, "gly_hit_85A_best"].fillna(0)) - 0.5) / len(valid_idx), 10)
             df.loc[valid_idx, "phys_rank_eq3"] = np.round((r_ip + r_sb + r_gl) / 3.0, 6)
+
+        valid_mp = [
+            i for i in idx
+            if pd.notna(df.loc[i, "ab_ag_iptm_mean"]) and pd.notna(df.loc[i, "min_sym_pae_best"])
+        ]
+        if len(valid_mp) >= 2:
+            r_mean = np.round((rankdata(df.loc[valid_mp, "ab_ag_iptm_mean"]) - 0.5) / len(valid_mp), 10)
+            r_pae = np.round((rankdata(-df.loc[valid_mp, "min_sym_pae_best"]) - 0.5) / len(valid_mp), 10)
+            df.loc[valid_mp, "b2_rank_mean_pae"] = np.round(0.5 * (r_mean + r_pae), 6)
 
     scol = "ab_ag_iptm_best" if sort_by == "auto" else sort_by
     if scol not in df.columns:
@@ -1058,8 +1070,11 @@ def load_custom_probe_pkl(probe_path: Path, expected_d_ab: int = 9216) -> dict:
         bundle = pickle.load(fh)
     if not isinstance(bundle, dict) or "model" not in bundle or not hasattr(bundle["model"], "predict_proba"):
         raise ValueError(f"Incompatible probe bundle in {pp}: expected dict with sklearn 'model' supporting predict_proba.")
-    if bundle.get("model_type") not in (None, "l2_linear_probe"):
-        raise ValueError(f"Incompatible model_type={bundle.get('model_type')!r} in {pp}; expected 'l2_linear_probe'.")
+    if bundle.get("model_type") not in (None, "l2_linear_probe", "adaptive_dual_proto"):
+        raise ValueError(
+            f"Incompatible model_type={bundle.get('model_type')!r} in {pp}; "
+            "expected 'l2_linear_probe' or 'adaptive_dual_proto'."
+        )
     if bundle.get("feature_spec") not in (None, "paired_igbert_esm2_v3"):
         raise ValueError(
             f"Incompatible feature_spec={bundle.get('feature_spec')!r} in {pp}; expected 'paired_igbert_esm2_v3'."
@@ -1070,15 +1085,26 @@ def load_custom_probe_pkl(probe_path: Path, expected_d_ab: int = 9216) -> dict:
 
 
 def score_custom_probe(probe_bundle: dict, ab_vecs: np.ndarray) -> np.ndarray:
-    """Apply L2 normalization matching finetune_fewshot.py and return positive probabilities."""
+    """Score antibodies with a loaded few-shot probe bundle and return positive probabilities.
+
+    Legacy `l2_linear_probe` bundles apply global L2 normalization (`input_norm="l2"`, default),
+    while `adaptive_dual_proto` bundles operate directly on raw 9,216-d features (`input_norm="none"`).
+    """
     X = np.asarray(ab_vecs, dtype=np.float32)
     if X.ndim == 1:
         X = X[None, :]
     expected = probe_bundle.get("d_ab")
     if expected is not None and X.shape[1] != int(expected):
         raise ValueError(f"Probe expected {expected} antibody features, got {X.shape[1]}.")
-    Xn = X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
-    probs = probe_bundle["model"].predict_proba(Xn)[:, 1]
+    default_norm = "none" if probe_bundle.get("model_type") == "adaptive_dual_proto" else "l2"
+    input_norm = str(probe_bundle.get("input_norm", default_norm)).lower()
+    if input_norm == "none":
+        X_in = X
+    elif input_norm == "l2":
+        X_in = X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
+    else:
+        raise ValueError(f"Unsupported probe input_norm={input_norm!r}; expected 'l2' or 'none'.")
+    probs = probe_bundle["model"].predict_proba(X_in)[:, 1]
     return np.asarray(probs, dtype=np.float64)
 
 
@@ -1234,6 +1260,7 @@ def fuse_dual_model_scores(
     for col in ("dual_raw_iptm_50_50", "dual_pooled_rank_50_50", "dual_panel_rank_50_50"):
         m[col] = np.nan
     if b2_mean in m.columns and "c1_iptm_mean" in m.columns:
+        m["dual_raw_mean_50_50"] = np.nan
         m["dual_panel_rank_mean_50_50"] = np.nan
     if b2_pae and "c1_min_pae_best" in m.columns:
         m["dual_panel_rank_pae_50_50"] = np.nan
@@ -1252,6 +1279,9 @@ def fuse_dual_model_scores(
             both_mean = both_ok & m[b2_mean].notna() & m["c1_iptm_mean"].notna()
             if both_mean.any():
                 sub_m = m.loc[both_mean]
+                m.loc[both_mean, "dual_raw_mean_50_50"] = np.round(
+                    0.5 * (sub_m[b2_mean] + sub_m["c1_iptm_mean"]), 4
+                )
                 m.loc[both_mean, "dual_panel_rank_mean_50_50"] = np.round(
                     0.5 * (_panel_rank_exact(sub_m, b2_mean) + _panel_rank_exact(sub_m, "c1_iptm_mean")), 8
                 )
@@ -1336,7 +1366,9 @@ def main():
     ap.add_argument("--custom_dual_dir", default=None,
                     help="Directory containing custom few-shot CDRDualEncoderV3 .pt checkpoints from finetune_fewshot.py")
     ap.add_argument("--custom_probe_pkl", default=None,
-                    help="Path to a few-shot L2 linear probe .pkl exported by finetune_fewshot.py")
+                    help="Path to a few-shot probe .pkl (l2_linear_probe or adaptive_dual_proto) exported by finetune_fewshot.py")
+    ap.add_argument("--repair_fr4", action="store_true",
+                    help="Opt-in conservative repair of canonical 1-bp VL J-C junction FR4 frameshifts (strict no-op on intact VL)")
     ap.add_argument("--skip_stage1", action="store_true",
                     help="Skip Stage-1 sequence scoring (e.g., for known binders) and directly emit Stage-2 inputs")
     ap.add_argument("--dedup_clonotypes", action="store_true",
@@ -1389,7 +1421,7 @@ def main():
     ap.add_argument("--b2_high_thr", type=float, default=0.60)
     ap.add_argument("--c1_high_thr", type=float, default=0.25)
     ap.add_argument("--sort_by", default="auto",
-                    help="Sort column (auto -> ab_ag_iptm_best; alternatives: ab_ag_iptm_mean, ab_ag_iptm_top2, phys_rank_eq3, delta_iptm_gfp_mean)")
+                    help="Sort column (auto -> ab_ag_iptm_best / dual_panel_rank_50_50; alternatives: b2_rank_mean_pae, ab_ag_iptm_mean, ab_ag_iptm_top2, phys_rank_eq3, delta_iptm_gfp_mean, dual_raw_mean_50_50)")
     ap.add_argument("--sticky_mean_thr", type=float, default=0.55,
                     help="Multi-sample GFP mean ipTM threshold for HIGH_STICKY flag (default 0.55)")
     ap.add_argument("--sticky_frac_thr", type=float, default=0.50,
@@ -1422,6 +1454,9 @@ def main():
         raise ValueError("Specify either --use_prod or --custom_dual_dir, not both.")
 
     df = validate_antibody_dataframe(_read_csv_preserve_ids(Path(args.input)), source=str(args.input))
+    if args.repair_fr4:
+        df, fr4_counts = apply_optional_fr4_repair(df)
+        print(f"Optional VL FR4 QC (--repair_fr4): {fr4_counts}")
     name_to_slug = validate_unique_job_names(df["name"].tolist(), source=str(args.input))
     ref_d: dict[str, str] = {}
     try:

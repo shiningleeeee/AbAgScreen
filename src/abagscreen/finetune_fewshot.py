@@ -5,8 +5,10 @@ Given a labeled CSV (columns: vh, vl, label [0/1]; optional name), runs clonotyp
 (VH >=85% identity) cross-validation comparing:
   1) zero_shot_dual      : base v3_dual_cdr_exp ensemble
   2) proto_max_cos       : nearest-positive cosine similarity on frozen paired IgBert + ESM-2 features
-  3) l2_linear_probe     : L2-regularized logistic regression (C in {0.005, 0.02, 0.1})
-  4) l2sp_head_ft        : strict head-only fine-tuning (ab_net.6 + scale + bias) with BCE + L2-SP
+  3) adaptive_dual_proto : sample-size-adaptive dual-view linear (Full+CDR SoftStd) + multi-epitope
+                           LSE cosine prototype ensemble (recommended Pareto-validated probe)
+  4) l2_linear_probe     : L2-regularized logistic regression (C in {0.005, 0.02, 0.1})
+  5) l2sp_head_ft        : strict head-only fine-tuning (ab_net.6 + scale + bias) with BCE + L2-SP
                            anchor regularization toward pretrained weights (no historical sample replay)
 
 Safeguards:
@@ -41,7 +43,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 try:
-    from .features import annotate_cdr_approx
+    from .features import annotate_cdr_approx, apply_optional_fr4_repair
+    from .fewshot_probes import AdaptiveDualProtoProbe
     from .predict_v3 import (
         clean_seq,
         embed_esm2,
@@ -51,7 +54,8 @@ try:
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from features import annotate_cdr_approx
+    from features import annotate_cdr_approx, apply_optional_fr4_repair
+    from fewshot_probes import AdaptiveDualProtoProbe
     from predict_v3 import (
         clean_seq,
         embed_esm2,
@@ -426,6 +430,18 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--require_forgetting_guard", action="store_true",
                     help="Refuse to export neural weights unless --val_csv is provided and passes --max_forgetting")
     ap.add_argument("--save_best", action="store_true", help="Export best CV model if it beats zero-shot")
+    ap.add_argument(
+        "--strategy",
+        default="auto",
+        choices=["auto", "adaptive_dual_proto", "l2_probe", "l2sp_head_ft"],
+        help="Export selection strategy when --save_best is set (default: auto best CV; "
+             "'adaptive_dual_proto' pins the Pareto-validated adaptive probe without inner-CV winner-take-all variance)",
+    )
+    ap.add_argument(
+        "--repair_fr4",
+        action="store_true",
+        help="Opt-in conservative repair of canonical 1-bp VL J-C junction FR4 frameshifts (strict no-op on intact VL)",
+    )
     ap.add_argument("--include_input_columns", action="store_true",
                     help="Include raw sequences and extra input columns in cv_oof_predictions.csv (omitted by default)")
     ap.add_argument("--ref_json", default="auto",
@@ -437,6 +453,9 @@ def main(argv: list[str] | None = None):
     if "label" not in df.columns:
         raise ValueError(f"Missing required column 'label' in {args.input}")
     df = validate_antibody_dataframe(df, source=str(args.input))
+    if args.repair_fr4:
+        df, fr4_counts = apply_optional_fr4_repair(df)
+        print(f"Optional VL FR4 QC (--repair_fr4): {fr4_counts}")
     y = validate_binary_labels(df["label"].tolist(), source=str(args.input))
     n_pos, n_neg = int((y == 1).sum()), int((y == 0).sum())
     print(f"Loaded {len(df)} labeled antibodies: {n_pos} positive, {n_neg} negative.")
@@ -473,6 +492,7 @@ def main(argv: list[str] | None = None):
     oof = {
         "zero_shot_dual": score_dual(zs_mods, X, ag_vec, args.device),
         "proto_max_cos": np.zeros(len(df), np.float32),
+        "adaptive_dual_proto": np.zeros(len(df), np.float32),
         "l2_probe_C0.005": np.zeros(len(df), np.float32),
         "l2_probe_C0.02": np.zeros(len(df), np.float32),
         "l2_probe_C0.1": np.zeros(len(df), np.float32),
@@ -483,6 +503,9 @@ def main(argv: list[str] | None = None):
     for _, (tr, va) in enumerate(sgkf.split(X, y, groups)):
         pos_m = y[tr] == 1
         oof["proto_max_cos"][va] = (Xn[va] @ Xn[tr][pos_m].T).max(axis=1)
+        adp = AdaptiveDualProtoProbe(k0=20.0, C=0.005, tau=0.25)
+        adp.fit(X[tr], y[tr])
+        oof["adaptive_dual_proto"][va] = adp.predict_proba(X[va])[:, 1]
         for C, key in ((0.005, "l2_probe_C0.005"), (0.02, "l2_probe_C0.02"), (0.1, "l2_probe_C0.1")):
             clf = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=1000, class_weight="balanced"))
             clf.fit(Xn[tr], y[tr])
@@ -496,11 +519,18 @@ def main(argv: list[str] | None = None):
         auc = float(roc_auc_score(y, pred))
         ap_s = float(average_precision_score(y, pred))
         report[name] = {"auroc": round(auc, 4), "auprc": round(ap_s, 4)}
-        print(f"  {name:18s}: AUROC={auc:.4f} | AUPRC={ap_s:.4f}")
+        print(f"  {name:20s}: AUROC={auc:.4f} | AUPRC={ap_s:.4f}")
 
-    best_nm = max(report, key=lambda s: report[s]["auroc"])
+    if args.strategy == "adaptive_dual_proto":
+        best_nm = "adaptive_dual_proto"
+    elif args.strategy == "l2_probe":
+        best_nm = max((s for s in report if s.startswith("l2_probe_")), key=lambda s: report[s]["auroc"])
+    elif args.strategy == "l2sp_head_ft":
+        best_nm = "l2sp_head_ft"
+    else:
+        best_nm = max(report, key=lambda s: report[s]["auroc"])
     zs_auc = report["zero_shot_dual"]["auroc"]
-    print(f"\nBest CV strategy: {best_nm} (AUROC={report[best_nm]['auroc']:.4f} vs zero_shot={zs_auc:.4f}, delta={report[best_nm]['auroc'] - zs_auc:+.4f})")
+    print(f"\nSelected strategy ({args.strategy}): {best_nm} (AUROC={report[best_nm]['auroc']:.4f} vs zero_shot={zs_auc:.4f}, delta={report[best_nm]['auroc'] - zs_auc:+.4f})")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -527,6 +557,30 @@ def main(argv: list[str] | None = None):
                 "drop_auroc": None,
                 "max_forgetting": float(args.max_forgetting),
             }
+        elif best_nm == "adaptive_dual_proto":
+            probe = AdaptiveDualProtoProbe(k0=20.0, C=0.005, tau=0.25)
+            probe.fit(X, y)
+            out_pkl = out_dir / f"{target_key}_adaptive_dual_proto.pkl"
+            bundle = {
+                "format_version": 2,
+                "model_type": "adaptive_dual_proto",
+                "input_norm": "none",
+                "feature_spec": FEATURE_SPEC_V3,
+                "d_ab": int(X.shape[1]),
+                "target": target_key,
+                "k0": 20.0,
+                "C": 0.005,
+                "tau": 0.25,
+                "cv_auroc": report[best_nm]["auroc"],
+                "n_pos": n_pos,
+                "n_neg": n_neg,
+                "forgetting_guard": {"status": "not_applicable_frozen_probe", "passed": True, "allow_export": True},
+                "model": probe,
+            }
+            with open(out_pkl, "wb") as f:
+                pickle.dump(bundle, f)
+            exported_files.append(str(out_pkl))
+            print(f"Saved frozen AdaptiveDualProtoProbe -> {out_pkl}")
         elif best_nm.startswith("l2_probe_"):
             C = float(best_nm.split("C")[1])
             clf = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=1000, class_weight="balanced"))

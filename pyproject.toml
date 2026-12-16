@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abagscreen"
-version = "0.2.2"
+version = "0.2.3"
 description = "Two-stage antibody-antigen screening and epitope mapping pipeline combining sequence models (IgBert, ESM-2) with 3D co-folding (Boltz-2, Chai-1)."
 readme = "README.md"
 license = { file = "LICENSE" }

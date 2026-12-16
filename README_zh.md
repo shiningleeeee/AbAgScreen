@@ -78,10 +78,12 @@ bash scripts/run_pipeline.sh \
 
 | 场景 | 推荐参数 | 主要参考指标 |
 |---|---|---|
-| 折叠结构域常规结合筛选 | 默认纯蛋白 Boltz-2（`3` recycles、`75` steps、`4` samples）+ `--emit_decoy_gfp` | `ab_ag_iptm_best`、`ab_ag_iptm_mean`、`n_ge_060`、`min_sym_pae_best` |
-| 中等规模免疫文库（100–500 株 BCR） | `--dedup_clonotypes`（`--clonotype_h3_id 0.85`）聚类去重后直接全配跑 Stage 2 | `*_clonotypes.csv`、`clonotype_cluster_id`、`clonotype_size` |
+| 折叠结构域常规结合筛选 | 默认纯蛋白 Boltz-2（`3` recycles、`75` steps、`4` samples）+ `--emit_decoy_gfp` | `ab_ag_iptm_best`、`ab_ag_iptm_mean`、`b2_rank_mean_pae`、`n_ge_060`、`min_sym_pae_best` |
+| 异源多亚基病毒糖蛋白（`CHIKV E3-E2-E1`、`EBV gH/gL/gp42`） | 优先带完整生理伴侣复合物共折叠（避免裸亚基构象塌陷），仅对抗体↔目标链计分 | `ab_ag_iptm_mean`、`b2_rank_mean_pae`、`dual_raw_mean_50_50` |
+| 中等规模免疫文库（100–500 株 BCR） | `--dedup_clonotypes`（`--clonotype_h3_id 0.85`）（测序有轻链 FR4 移码时可选加 `--repair_fr4`）聚类去重后跑 Stage 2 | `*_clonotypes.csv`、`clonotype_cluster_id`、`clonotype_size` |
+| 同靶点少样本适配（`n_pos ≥ 5`） | `src/finetune_fewshot.py --save_best --strategy adaptive_dual_proto` → `--custom_probe_pkl` | `adaptive_dual_proto`（`.pkl`）、`cv_oof_predictions.csv` |
 | 已知结合抗体的条件表位定位 | `--skip_stage1`（按需加 `--with_chai1` / `--add_nglycans`） | 3D `<5 Å` 接触表位、`pose_jaccard`、`cdr_frac_best` |
-| 双模型交叉复核 | 启用 `--with_chai1` | `fusion_status`、`dual_panel_rank_50_50`、`agreement_flag` |
+| 双模型交叉复核 | 启用 `--with_chai1` | `fusion_status`、`dual_panel_rank_50_50`、`dual_raw_mean_50_50`、`agreement_flag` |
 | 柔性多亚基复合物（如 `EBV_gH_gL_gp42`） | `--dual_template_mode`（包装脚本中可用 `--dual_template`） | 同时查看无模板与 apo 模板构象 |
 | 高糖基化抗原表位定位（如 `EBV_gp350`） | `--add_nglycans` 和/或 `Chai-1 v2` | 3D `<5 Å` 接触表位（二分类排序请仍用纯蛋白模式） |
 | 寡聚体冠部 / 跨亚基表位 | `CHIKV_E2_AB_trimer`、`EBV_gB_D34_trimer`、`EBV_gB_D1_trimer` | 合并检查对称链 `C/D/E` 接触 |
@@ -101,6 +103,7 @@ bash scripts/run_pipeline.sh \
     - **当前默认发布混合（`0.45 / 0.55`：`v3_msmc_fam_full + v3_dual_cdr_exp`，见 `v3_default_hybrid_audit.json`）**：`ValC3 = 0.6148`、**`TestC3 = 0.6075`**、**`SAbC3 = 0.6596`**、`AbSci` 三子集 `0.4769 / 0.8698 / 0.8439`（均值 `0.7302`）。
     - 历史归档混合（`v3_results.json`，使用无 `_exp` 分支 `v3_dual_paired_igb_cdr`）：`ValC3 = 0.6158`、`TestC3 = 0.6035`、`SAbC3 = 0.6568`、`AbSci` 均值 `0.7204`。两套混合在 `TestC3` 上均未优于单模型 `MultiSAAI-MC v3`。
   - 在 230 个未见结构上，已测序列模型对同抗原匹配与错配抗体的表位区分差值 `Δ ≈ 0.000`。
+  - **少样本探针与二阶段统一共识（`v0.2.3`）**：`src/finetune_fewshot.py` 新增经跨靶点 Pareto 非退化检验的 `adaptive_dual_proto`（`src/abagscreen/fewshot_probes.py`），在零新增基础模型依赖前提下，用样本量平滑收缩（`w_disc = n_pos / (n_pos + 20)`）在对数几率空间融合“方差下界双视角线性探针（`Full-9216 + CDR-4608`）”与“去均值多表位平滑余弦原型（`SafeLSEProto`）”，兼顾小样本多表位病毒靶点与框架依赖型靶点（传 `--strategy adaptive_dual_proto` 可避免小样本内层 CV 赢家通吃方差）。另增可选 `--repair_fr4` 轻链 J–C 1-bp 移码修复（完整序列零改动）；Stage 2 新增无参辅助列 `b2_rank_mean_pae` 与单抗体双引擎共识分 `dual_raw_mean_50_50`（保留原有默认排序向后兼容）。
   - **Stage 1 推理增强（`v0.2.2`）**：默认附带 0 算力 CDR 理化特征与多反应性提示列（`polyreactivity_flags`，仅告警不淘汰），以及基于内置跨家族无关背景面板的去偏边际 `bg_rel_margin_*`（单靶点亦可计算，可用 `--no_bg_margin` 关闭）。由于背景扣减在不同靶点上存在取舍（如 `AbBD/1n8z 0.681 -> 0.903`、`AbSci/azgp1-a 0.480 -> 0.560`，但 `AbSci/chi3l2 0.870 -> 0.757`、`SAbC3 0.659 -> 0.629`），默认仍保持按 `hybrid_*` 排序；需要去偏或无序区滑窗扫描时可通过 `--rank_by bg_rel_margin` 或 `--idr_window_scan` 显式启用。
 - **Stage 2（`GRAND_52`：52 组复合物，7 个面板各自正负平衡；26 个唯一 `ab_key` 簇的记录分布为 `7` 个 1正0负、`14` 个 1正1负 [全在 `NEW_28`]、`3` 个 1正2负、`2` 个 1正3负；以下区间与 `p` 值采用按 `ab_key` 整簇 10,000× 配对 Bootstrap）**：
   - `NEW_28`（独立队列，14 抗体簇）：Boltz-2 `0.7449`、Chai-1 `0.5510`、50/50 面板秩融合 `0.6990` `[0.490, 0.916]`（`Δ = -0.0459, p = 0.740`）。

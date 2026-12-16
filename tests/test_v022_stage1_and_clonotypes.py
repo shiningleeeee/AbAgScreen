@@ -62,8 +62,8 @@ VL_BASE = "DIQMTQSPSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGT
 
 class TestV022Stage1AndClonotypes(unittest.TestCase):
     def test_version_alignment(self):
-        self.assertEqual(PKG_VERSION, "0.2.2")
-        self.assertEqual(CHAI1_RUNNER_VERSION, "0.2.2")
+        self.assertEqual(PKG_VERSION, "0.2.3")
+        self.assertEqual(CHAI1_RUNNER_VERSION, PKG_VERSION)
 
     def test_cdr_physchem_and_charge_complementarity(self):
         p_ok = compute_cdr_physchem(VH_BASE, VL_BASE)

@@ -396,3 +396,106 @@ def deduplicate_clonotypes(
     reps_df["clonotype_size"] = [row_sizes[i] for i in rep_indices]
     reps_df["cdrh3_len"] = [physchems[i]["cdrh3_len"] for i in rep_indices]
     return reps_df, full_map_df
+
+
+_VALID_AA_SET = set("ACDEFGHIKLMNPQRSTVWY")
+_IGK_INTACT_RE = re.compile(r"FG[A-Z]GT[KRQNG][VLMI][EDGL][IVLM][KR]")
+_IGK_JC_RE = re.compile(r"FG[A-Z]GT[KRQNG][VLMI]")
+_IGL_INTACT_RE = re.compile(r"FG[A-Z]GT[KRQNEG][VLIM][TS][VIAM][LR]")
+_IGL_JC_RE = re.compile(r"FG[A-Z]GT[KRQNEG][VLIM]")
+
+
+def repair_vl_fr4_frameshift(
+    vl_seq: str,
+    locus: str = "",
+    j_call: str = "",
+) -> tuple[str, str]:
+    """Repair canonical 1-bp J-C junction frameshifts at the C-terminal FR4 of human VL chains.
+
+    Strictly a no-op (`"OK"`) on intact VL variable domains (matching canonical IGK/IGL FR4 motifs).
+    If a J-C sequencing deletion truncates/frameshifts the last 3 residues right after
+    `FGxGT[K/R/Q/N][V/L/M/I]`, restores the canonical germline FR4 terminus (`DIK` for `IGKJ3`,
+    `EIK` for other `IGK`, `TVL` for `IGL`) and returns status `"REPAIRED_JC"`.
+    Unrecognized or truncated sequences are returned untouched with status `"UNREPAIRED"`.
+    """
+    seq = str(vl_seq or "").strip().upper()
+    if len(seq) < 80:
+        return seq, "UNREPAIRED"
+
+    loc = str(locus or "").strip().upper()
+    jc = str(j_call or "").strip().upper()
+    if not loc:
+        if "IGLJ" in jc or "IGLV" in jc:
+            loc = "IGL"
+        elif "IGKJ" in jc or "IGKV" in jc:
+            loc = "IGK"
+
+    tail_region = seq[70:]
+
+    # 1) Intact check first (strict no-op on already-clean sequences)
+    if loc == "IGK":
+        m = _IGK_INTACT_RE.search(tail_region)
+        if m:
+            fv = seq[:70 + m.end()]
+            if set(fv).issubset(_VALID_AA_SET):
+                return seq, "OK"
+    elif loc == "IGL":
+        m = _IGL_INTACT_RE.search(tail_region)
+        if m:
+            fv = seq[:70 + m.end()]
+            if set(fv).issubset(_VALID_AA_SET):
+                return seq, "OK"
+    else:
+        for rx in (_IGK_INTACT_RE, _IGL_INTACT_RE):
+            m = rx.search(tail_region)
+            if m:
+                fv = seq[:70 + m.end()]
+                if set(fv).issubset(_VALID_AA_SET):
+                    return seq, "OK"
+
+    # 2) Attempt conservative J-C junction 1-bp frameshift repair
+    # Infer locus from N-terminal germline hallmarks if not explicitly supplied
+    if not loc:
+        if seq.startswith(("QS", "SY", "QP", "QA", "NF", "LP", "SS")):
+            loc = "IGL"
+        else:
+            loc = "IGK"
+
+    if loc == "IGL":
+        m2 = _IGL_JC_RE.search(tail_region)
+        if m2:
+            prefix = seq[:70 + m2.end()]
+            if set(prefix).issubset(_VALID_AA_SET):
+                return prefix + "TVL", "REPAIRED_JC"
+    else:
+        m2 = _IGK_JC_RE.search(tail_region)
+        if m2:
+            prefix = seq[:70 + m2.end()]
+            if set(prefix).issubset(_VALID_AA_SET):
+                tail = "DIK" if "IGKJ3" in jc else "EIK"
+                return prefix + tail, "REPAIRED_JC"
+
+    return seq, "UNREPAIRED"
+
+
+def apply_optional_fr4_repair(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Apply `repair_vl_fr4_frameshift` to `vl_c` (or `vl`) column of an antibody DataFrame."""
+    work = df.copy()
+    vl_col = "vl_c" if "vl_c" in work.columns else "vl"
+    locus_col = next((c for c in ("l_locus", "vl_locus", "light_locus", "locus") if c in work.columns), None)
+    j_col = next((c for c in ("vl_j", "j_call_vl", "j_call", "light_j") if c in work.columns), None)
+
+    repaired_seqs: list[str] = []
+    statuses: list[str] = []
+    counts = {"OK": 0, "REPAIRED_JC": 0, "UNREPAIRED": 0}
+    for idx, row in work.iterrows():
+        loc_v = str(row[locus_col]) if locus_col and pd.notna(row[locus_col]) else ""
+        j_v = str(row[j_col]) if j_col and pd.notna(row[j_col]) else ""
+        new_vl, st = repair_vl_fr4_frameshift(str(row[vl_col]), locus=loc_v, j_call=j_v)
+        repaired_seqs.append(new_vl)
+        statuses.append(st)
+        counts[st] = counts.get(st, 0) + 1
+
+    work[vl_col] = repaired_seqs
+    work["vl_fr4_status"] = statuses
+    return work, counts

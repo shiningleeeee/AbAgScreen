@@ -90,10 +90,12 @@ bash scripts/run_pipeline.sh \
 
 | Scenario | Recommended flags | Primary outputs |
 |---|---|---|
-| Standard binder screening (folded domains) | Default protein-only Boltz-2 (`3` recycles, `75` steps, `4` samples) + `--emit_decoy_gfp` | `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `n_ge_060`, `min_sym_pae_best` |
-| Medium-scale libraries (100–500 BCRs) | `--dedup_clonotypes` (`--clonotype_h3_id 0.85`) -> full-quality Stage-2 on representatives | `*_clonotypes.csv`, `clonotype_cluster_id`, `clonotype_size` |
+| Standard binder screening (folded domains) | Default protein-only Boltz-2 (`3` recycles, `75` steps, `4` samples) + `--emit_decoy_gfp` | `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `b2_rank_mean_pae`, `n_ge_060`, `min_sym_pae_best` |
+| Heteromeric viral glycoproteins (`CHIKV E3-E2-E1`, `EBV gH/gL/gp42`) | Co-fold the native physiological chaperone complex (not bare sub-complexes), scoring strictly `Ab <-> target` chains | `ab_ag_iptm_mean`, `b2_rank_mean_pae`, `dual_raw_mean_50_50` |
+| Medium-scale libraries (100–500 BCRs) | `--dedup_clonotypes` (`--clonotype_h3_id 0.85`) (+ optional `--repair_fr4` for 1-bp VL J–C frameshifts) -> full-quality Stage-2 on representatives | `*_clonotypes.csv`, `clonotype_cluster_id`, `clonotype_size` |
+| Same-target few-shot adaptation (`n_pos >= 5`) | `src/finetune_fewshot.py --save_best --strategy adaptive_dual_proto` -> `--custom_probe_pkl` | `adaptive_dual_proto` (`.pkl`), `cv_oof_predictions.csv` |
 | Conditional epitope mapping (known binders) | `--skip_stage1` (+ `--with_chai1` / `--add_nglycans` as needed) | 3D `<5 Å` contacts, `pose_jaccard`, `cdr_frac_best` |
-| Dual-model cross-checking | `--with_chai1` (`scripts/run_pipeline.sh`) | `fusion_status`, `dual_panel_rank_50_50`, `agreement_flag` |
+| Dual-model cross-checking | `--with_chai1` (`scripts/run_pipeline.sh`) | `fusion_status`, `dual_panel_rank_50_50`, `dual_raw_mean_50_50`, `agreement_flag` |
 | Flexible quaternary complexes (`EBV_gH_gL_gp42`) | `--dual_template_mode` (`--dual_template` in wrapper) | Un-templated and apo-templated poses side by side |
 | Heavily glycosylated epitope mapping (`EBV_gp350`) | `--add_nglycans` and/or Chai-1 v2 | 3D `<5 Å` contacts (use protein-only runs for binary ranking) |
 | Oligomeric crown / inter-protomer epitopes | `CHIKV_E2_AB_trimer`, `EBV_gB_D34_trimer`, `EBV_gB_D1_trimer` | Contacts across symmetric chains `C/D/E` |
@@ -121,6 +123,7 @@ Stage-1 splits control sequence identity (`C3`: `<40%` antigen, `<85%` antibody)
 
   *AbSci denominators & MMseqs2 (`-s 7.5, qcov ≥ 0.3`) antigen homology vs `train_pos_strict`: `azgp1-a` (`n = 95`, `83/12`, max id `0.397`), `chi3l2` (`n = 187`, `66/121`, no MMseqs2 hit — previously stored as `0.0`), `il36ra` (`n = 187`, `73/114`, max id `1.000`, seen antigen). Neither hybrid exceeds standalone `MultiSAAI-MC v3` on `TestC3`.*
 - **Sequence-only antibody-conditioned epitope check**: Across 230 unseen structures, tested sequence models showed `Δ ≈ 0.000` between matched and mismatched antibodies on the same antigen (`0.6650 vs 0.6662` SAbDab C3; `0.6269 vs 0.6267` EBV/CHIKV), motivating Stage-2 3D co-folding.
+- **Few-shot probe & Stage-2 consensus (`v0.2.3`)**: `src/finetune_fewshot.py` adds `adaptive_dual_proto` (`AdaptiveDualProtoProbe` in `src/abagscreen/fewshot_probes.py`), combining variance-floored dual-view linear probes (`Full-9216 + CDR-4608` `SoftStandardScaler`) with centered multi-epitope smooth cosine prototypes (`SafeLSEProto`) via Bayesian sample-size shrinkage (`w_disc = n_pos / (n_pos + 20)`) in logit space—requiring zero extra foundation models and passing cross-target Pareto non-regression across diverse viral (`EBV`, `CHIKV`, `CMV gB`, `Flu`, `HIV`) and non-viral (`Dsg3`, `TPO`, `RhD`, `Cobratoxin`, `AbBD 4fqi`) cohorts (`--strategy adaptive_dual_proto` avoids noisy inner-CV winner-take-all variance). An opt-in `--repair_fr4` QC helper repairs canonical 1-bp VL J–C FR4 frameshifts (strict no-op on intact sequences). Stage-2 adds zero-parameter `b2_rank_mean_pae` (within-panel Boltz-2 mean `ipTM` + min `PAE` rank blend) and `dual_raw_mean_50_50` (`0.5 * (b2_mean + c1_mean)`, single-antibody consensus) alongside existing default columns.
 - **Stage-1 inference diagnostics (`v0.2.2`)**: Every Stage-1 run emits zero-GPU CDR physicochemical descriptors and advisory `polyreactivity_flags` (`LONG_AROM_H3`, `HIGH_POS_CHARGE`, `HIGH_HYDRO_H3`; informational only, never hard-filtered) plus fixed cross-family background margins (`bg_rel_margin_*`, computed even for single-target queries; opt out via `--no_bg_margin`). Raw `hybrid_*` ranking remains the default because background subtraction is target-dependent (e.g., lifting `AbBD/1n8z` `0.681 -> 0.903` and `AbSci/azgp1-a` `0.480 -> 0.560`, while lowering `AbSci/chi3l2` `0.870 -> 0.757` and `SAbC3` `0.659 -> 0.629`). Use `--rank_by bg_rel_margin` or `--idr_window_scan` explicitly when screening disordered regions or checking broadly sticky CDR-H3 baselines.
 
 ### Stage 2 (Boltz-2.2.1 vs Chai-1 v2 on `GRAND_52`)
@@ -183,8 +186,9 @@ Evaluated on 52 complexes (`26` positive / `26` negative; all 7 viral panels are
 │   ├── abagscreen/              # Python package
 │   │   ├── predict_v3.py        # CLI: Stage 1, --skip_stage1, Boltz-2 emit/parse, Chai-1 emit, outer fusion
 │   │   ├── run_chai1.py         # Chai-1 v2 runner (Boltz MSA reuse, pandas 3 patch, VRAM offload)
-│   │   ├── finetune_fewshot.py  # Experimental clonotype-grouped few-shot CLI (L2 probe & head-only L2-SP)
-│   │   ├── features.py          # Sequence descriptors and heuristic CDR annotation with fallback meta
+│   │   ├── finetune_fewshot.py  # Clonotype-grouped few-shot CLI (AdaptiveDualProtoProbe, L2 probe & head-only L2-SP)
+│   │   ├── fewshot_probes.py    # Pure NumPy/sklearn AdaptiveDualProtoProbe, SafeLSEProto & SoftStandardScaler
+│   │   ├── features.py          # Sequence descriptors, heuristic CDR annotation & optional --repair_fr4 QC
 │   │   └── models_v3.py         # MultiSAAI-MC v3 and CDR-DualEncoder v3 architectures
 │   └── {predict_v3,run_chai1,finetune_fewshot}.py  # CLI entry shims
 ├── experiments/                 # 30 numbered benchmark, bootstrap, and plotting scripts (01..27)

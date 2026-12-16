@@ -36,6 +36,7 @@ WITH_CHAI1=0
 USE_PROD=0
 SKIP_STAGE1=0
 DEDUP_CLONOTYPES=0
+REPAIR_FR4=0
 CLONO_H3_ID="0.85"
 CLONO_VH_ID="0.80"
 CLONO_COUNT_COL=""
@@ -66,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --use_prod) USE_PROD=1; shift ;;
     --skip_stage1) SKIP_STAGE1=1; shift ;;
     --dedup_clonotypes) DEDUP_CLONOTYPES=1; shift ;;
+    --repair_fr4) REPAIR_FR4=1; shift ;;
     --clonotype_h3_id) CLONO_H3_ID="$2"; shift 2 ;;
     --clonotype_vh_id) CLONO_VH_ID="$2"; shift 2 ;;
     --clonotype_count_col) CLONO_COUNT_COL="$2"; shift 2 ;;
@@ -83,7 +85,7 @@ while [[ $# -gt 0 ]]; do
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
       echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
-      echo "       [--use_prod] [--skip_stage1] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
+      echo "       [--use_prod] [--skip_stage1] [--repair_fr4] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
       echo "       [--clonotype_vh_id 0.80] [--clonotype_count_col COL]"
       echo "       [--idr_window_scan] [--idr_win_size 60] [--idr_win_stride 20]"
       echo "       [--rank_by hybrid|rel_margin|bg_rel_margin|idr_win_dual_bg_margin|idr_win_dual_max]"
@@ -143,6 +145,7 @@ else
 fi
 if [[ "$USE_PROD" == "1" ]]; then S1_ARGS+=(--use_prod); fi
 if [[ "$SKIP_STAGE1" == "1" ]]; then S1_ARGS+=(--skip_stage1); fi
+if [[ "$REPAIR_FR4" == "1" ]]; then S1_ARGS+=(--repair_fr4); fi
 if [[ "$DEDUP_CLONOTYPES" == "1" ]]; then
   S1_ARGS+=(--dedup_clonotypes --clonotype_h3_id "$CLONO_H3_ID" --clonotype_vh_id "$CLONO_VH_ID")
   if [[ -n "$CLONO_COUNT_COL" ]]; then S1_ARGS+=(--clonotype_count_col "$CLONO_COUNT_COL"); fi
