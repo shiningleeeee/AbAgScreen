@@ -13,7 +13,12 @@ The default released `0.45 / 0.55` hybrid (`v3_msmc_fam_full + v3_dual_cdr_exp`)
 ## Download and Verify
 
 ```bash
+# Option A: via GitHub CLI
 gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
+
+# Option B: direct curl (no gh CLI required — recommended on fresh cloud GPU instances)
+curl -fSL https://github.com/shiningleeeee/AbAgScreen/releases/download/v0.1.0/abagscreen-checkpoints-v3.tar.gz -o abagscreen-checkpoints-v3.tar.gz
+
 tar -xzf abagscreen-checkpoints-v3.tar.gz && rm abagscreen-checkpoints-v3.tar.gz
 cd checkpoints && sha256sum -c SHA256SUMS.txt
 ```

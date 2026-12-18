@@ -260,11 +260,21 @@ class TestV023ParetoUpgrades(unittest.TestCase):
             self.assertNotIn("--repair_fr4", r_def.stdout)
 
             r_on = subprocess.run(
-                [bash, "scripts/run_pipeline.sh", "--input", "examples/sample_antibodies.csv", "--targets", "EBV_gB", "--out_dir", f"{td}/d1", "--repair_fr4", "--dry_run"],
+                [
+                    bash, "scripts/run_pipeline.sh",
+                    "--input", "examples/sample_antibodies.csv",
+                    "--targets", "EBV_gB",
+                    "--out_dir", f"{td}/d1",
+                    "--repair_fr4",
+                    "--custom_probe_pkl", f"{td}/probe.pkl",
+                    "--dry_run",
+                ],
                 cwd=str(ROOT), capture_output=True, text=True,
             )
             self.assertEqual(r_on.returncode, 0, r_on.stderr)
             self.assertIn("--repair_fr4", r_on.stdout)
+            self.assertIn("--custom_probe_pkl", r_on.stdout)
+            self.assertNotIn("--custom_probe_pkl", r_def.stdout)
 
 
 if __name__ == "__main__":

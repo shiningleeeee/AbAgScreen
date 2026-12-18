@@ -34,6 +34,8 @@ ADD_NGLYCANS=0
 GFP_DECOY=0
 WITH_CHAI1=0
 USE_PROD=0
+CUSTOM_PROBE_PKL=""
+CUSTOM_DUAL_DIR=""
 SKIP_STAGE1=0
 DEDUP_CLONOTYPES=0
 REPAIR_FR4=0
@@ -65,6 +67,8 @@ while [[ $# -gt 0 ]]; do
     --gfp_decoy) GFP_DECOY=1; shift ;;
     --with_chai1) WITH_CHAI1=1; shift ;;
     --use_prod) USE_PROD=1; shift ;;
+    --custom_probe_pkl) CUSTOM_PROBE_PKL="$2"; shift 2 ;;
+    --custom_dual_dir) CUSTOM_DUAL_DIR="$2"; shift 2 ;;
     --skip_stage1) SKIP_STAGE1=1; shift ;;
     --dedup_clonotypes) DEDUP_CLONOTYPES=1; shift ;;
     --repair_fr4) REPAIR_FR4=1; shift ;;
@@ -85,7 +89,8 @@ while [[ $# -gt 0 ]]; do
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
       echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
-      echo "       [--use_prod] [--skip_stage1] [--repair_fr4] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
+      echo "       [--use_prod] [--custom_probe_pkl PATH] [--custom_dual_dir DIR]"
+      echo "       [--skip_stage1] [--repair_fr4] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
       echo "       [--clonotype_vh_id 0.80] [--clonotype_count_col COL]"
       echo "       [--idr_window_scan] [--idr_win_size 60] [--idr_win_stride 20]"
       echo "       [--rank_by hybrid|rel_margin|bg_rel_margin|idr_win_dual_bg_margin|idr_win_dual_max]"
@@ -144,6 +149,8 @@ else
   S1_ARGS+=(--targets "${T_ARR[@]}")
 fi
 if [[ "$USE_PROD" == "1" ]]; then S1_ARGS+=(--use_prod); fi
+if [[ -n "$CUSTOM_PROBE_PKL" ]]; then S1_ARGS+=(--custom_probe_pkl "$CUSTOM_PROBE_PKL"); fi
+if [[ -n "$CUSTOM_DUAL_DIR" ]]; then S1_ARGS+=(--custom_dual_dir "$CUSTOM_DUAL_DIR"); fi
 if [[ "$SKIP_STAGE1" == "1" ]]; then S1_ARGS+=(--skip_stage1); fi
 if [[ "$REPAIR_FR4" == "1" ]]; then S1_ARGS+=(--repair_fr4); fi
 if [[ "$DEDUP_CLONOTYPES" == "1" ]]; then

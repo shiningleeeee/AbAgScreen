@@ -219,3 +219,20 @@ All historical tables above (`results/tables/boltz2_grand52.csv`, `chai1_grand52
    - Zero-GPU CDR physicochemical descriptors and advisory `polyreactivity_flags` (`LONG_AROM_H3`, `HIGH_POS_CHARGE`, `HIGH_HYDRO_H3`) in Stage-1 outputs.
    - Opt-in `--idr_window_scan` (`--idr_win_size 60 --idr_win_stride 20`) for intrinsically disordered antigen segments, reporting `idr_best_win_*`, `idr_win_dual_max_*`, `idr_win_dual_bg_margin_*`, and `idr_win_charge_comp_*`.
    - Opt-in `--dedup_clonotypes` (`--clonotype_h3_id 0.85 --clonotype_vh_id 0.80`) greedy clonotype deduplication before Stage 1/2, writing a 1-to-1 `*_clonotypes.csv` map (no raw sequences) and carrying `clonotype_cluster_id` / `clonotype_size` into Stage-1 outputs and `stage2_manifest.csv`.
+
+---
+
+## 13. Cross-Target Pareto-Validated Few-Shot & Stage-2 Consensus (v0.2.3)
+
+1. **Stage-1 few-shot Pareto audit (`AdaptiveDualProtoProbe`, zero extra foundation models)**:
+   - Evaluated across 13 independent cohorts (12 multi-clonotype viral + non-viral cohorts plus single-scaffold `AbBD/4fqi`, 10-seed clonotype-grouped CV; synthetic single-parent-H3 `AbSci` libraries excluded from multi-clonotype CV):
+     - `v0.2.2 CLI Auto` (inner-CV argmax): `MULTI_12 = 0.6352`, `VIRAL_8 = 0.5554`, `NONVIR_4 = 0.7947`, `4fqi = 0.7343`.
+     - `v0.2.2 Full-Std` (`StandardScaler + L2` on 9,216-d): `MULTI_12 = 0.6697`, `VIRAL_8 = 0.5553`, `NONVIR_4 = 0.8984`, `4fqi = 0.7373`.
+     - **`v0.2.3 AdaptiveDualProtoProbe`** (`src/abagscreen/fewshot_probes.py`: `SoftStandardScaler(tau=0.25)` dual-view `0.45 Full-9216 + 0.55 CDR-4608` L2 linear branch + centered `CDR-4608` multi-epitope `SafeLSEProto` cosine branch blended in logit space via `w_disc = n_pos / (n_pos + 20)`): **`MULTI_12 = 0.7121` (`AUPRC = 0.742`, paired Wilcoxon `p = 0.0212` vs `Full-Std` and `p = 0.0005` vs `CLI Auto`)**, `VIRAL_8 = 0.6205 (+0.0652)`, `NONVIR_4 = 0.8951` (worst single-cohort drop across all 13 cohorts = `-0.013`), `4fqi = 0.7364`.
+   - Rejected non-Pareto candidates (kept out of defaults): hard `CDR-only` default (degraded framework-dependent `Human_Dsg3` by `-0.081`), mid-layer ESM / stacked biophysical features (degraded `CHIKV_public` `-0.108` and `Human_Dsg3` `-0.096`), and latent `v3_dual` replacement (`MULTI_12 -0.018`).
+   - Preserved `n_pos < 5` boundary warning: ultra-low-N targets (`n_pos < 5`, e.g., `2v2` EBNA1) should stay on zero-shot relative margins and Stage-2 3D co-folding rather than antibody-only few-shot probes.
+2. **Opt-in VL FR4 1-bp J–C frameshift QC (`--repair_fr4`)**:
+   - Implemented `repair_vl_fr4_frameshift` in `src/abagscreen/features.py` (strictly label-free; scans only canonical human κ/λ `FG.G` J–C boundary frameshifts and leaves intact light chains byte-identical).
+3. **Stage-2 multi-antigen consensus columns & native-chaperone co-folding**:
+   - Across 96 paired Boltz-2 + Chai-1 complexes spanning 7 viral antigens (`GRAND_52` + two external wet-lab cohorts), zero-parameter `dual_raw_mean_50_50 = 0.5 * (b2_mean + c1_mean)` ranked #1 overall (`Macro AUROC = 0.7268`), closely followed by single-engine `b2_rank_mean_pae = 0.5 * (rank(b2_mean) + rank(-b2_minPAE))` (`0.7267`), both added alongside existing default columns for full backward compatibility.
+   - Confirmed across two distinct viral families (`CHIKV E3-E2-E1` and `EBV gH/gL/gp42`) that co-folding heteromeric viral glycoproteins with their native physiological chaperone (`E3` / `gp42`) while scoring strictly `Ab <-> target` chains substantially outperforms bare sub-complex dimers.

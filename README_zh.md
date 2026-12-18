@@ -28,8 +28,9 @@
 git clone https://github.com/shiningleeeee/AbAgScreen.git
 cd AbAgScreen
 
-# 从 GitHub Releases 下载 Stage-1 权重（13 个 .pt 文件，约 152 MB）
-gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
+# 从 GitHub Releases 下载 Stage-1 权重（13 个 .pt 文件，约 152 MB；新云实例免 gh 可直接 curl）
+curl -fSL https://github.com/shiningleeeee/AbAgScreen/releases/download/v0.1.0/abagscreen-checkpoints-v3.tar.gz -o abagscreen-checkpoints-v3.tar.gz
+# 或: gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
 tar -xzf abagscreen-checkpoints-v3.tar.gz && rm abagscreen-checkpoints-v3.tar.gz
 cd checkpoints && sha256sum -c SHA256SUMS.txt && cd ..
 ```

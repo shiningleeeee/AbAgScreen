@@ -41,7 +41,9 @@ git clone https://github.com/shiningleeeee/AbAgScreen.git
 cd AbAgScreen
 
 # Download Stage-1 checkpoints (13 .pt files, 152 MB archive) from GitHub Releases
-gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
+# (Use `curl -fSL` directly on fresh cloud servers without `gh` CLI)
+curl -fSL https://github.com/shiningleeeee/AbAgScreen/releases/download/v0.1.0/abagscreen-checkpoints-v3.tar.gz -o abagscreen-checkpoints-v3.tar.gz
+# Or: gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
 tar -xzf abagscreen-checkpoints-v3.tar.gz && rm abagscreen-checkpoints-v3.tar.gz
 cd checkpoints && sha256sum -c SHA256SUMS.txt && cd ..
 ```

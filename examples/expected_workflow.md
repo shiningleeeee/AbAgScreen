@@ -19,7 +19,7 @@
    ```
    - For **known binders** (conditional epitope localization without Stage-1 filtering), add `--skip_stage1`.
    - For a **custom antigen**, replace `--targets ...` with `--custom_ag "CHAIN1_SEQ|CHAIN2_SEQ"` (optionally `--template_cif path/to/apo.cif`).
-   - To use experimental few-shot models exported by `src/finetune_fewshot.py`, pass `--custom_dual_dir path/to/custom_ckpts` or `--custom_probe_pkl path/to/target_l2_probe.pkl`.
+   - To use few-shot models exported by `src/finetune_fewshot.py` (e.g., `v0.2.3` Pareto-validated `--strategy adaptive_dual_proto`), pass `--custom_probe_pkl path/to/target_adaptive_dual_proto.pkl` (or `--custom_dual_dir path/to/custom_ckpts`). For libraries with canonical 1-bp VL J–C FR4 sequencing frameshifts, add opt-in `--repair_fr4`.
 
 3. **Run Boltz-2.2.1** (24 GB VRAM settings; `--use_msa_server` sends query sequences to Boltz-2's remote ColabFold MSA endpoint — omit for offline/local-MSA runs):
    ```bash
@@ -38,7 +38,9 @@
      --out runs/demo/boltz2_scores.csv
    ```
 
-5. **(Optional) Run Chai-1 v2 reusing Boltz-2 MSAs and outer-join fuse 50/50 ranks**:
+   Outputs include strict cross-interface `ab_ag_iptm_best`, `ab_ag_iptm_mean`, `min_sym_pae_best`, `b2_rank_mean_pae` (within-panel Boltz-2 mean `ipTM` + min `PAE` rank blend), and `parse_status`.
+
+5. **(Optional) Run Chai-1 v2 reusing Boltz-2 MSAs and outer-join fuse 50/50 ranks** (outputs both `dual_panel_rank_50_50` and single-antibody `dual_raw_mean_50_50`):
    ```bash
    python src/run_chai1.py \
      --fasta_dir runs/demo/chai1_fastas \
@@ -52,4 +54,13 @@
      --out runs/demo/dual_model_fused.csv
    ```
 
-Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1 --use_msa_server` (add `--skip_stage1` for known binders; omit `--use_msa_server` if you do not want query sequences sent externally).
+6. **(Optional) Same-target few-shot adaptation (`n_pos >= 5`, `v0.2.3`)**:
+   ```bash
+   python src/finetune_fewshot.py \
+     --input my_target_elisa.csv --target EBV_gH_gL_gp42 \
+     --strategy adaptive_dual_proto --repair_fr4 \
+     --out_dir runs/fewshot_probe --save_best
+   ```
+   Then pass `--custom_probe_pkl runs/fewshot_probe/EBV_gH_gL_gp42_adaptive_dual_proto.pkl` directly into `src/predict_v3.py` or `scripts/run_pipeline.sh`.
+
+Steps 2–5 can also be run via `bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets "EBV_gB EBV_gp350" --out_dir runs/demo --top_k 4 --gfp_decoy --with_chai1 --use_msa_server` (add `--skip_stage1` for known binders, `--custom_probe_pkl PATH` for a trained few-shot probe, or `--repair_fr4` for VL J–C FR4 repair; omit `--use_msa_server` if you do not want query sequences sent externally).
