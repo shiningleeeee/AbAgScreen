@@ -22,15 +22,22 @@ jobs:
         run: python -m compileall -q src/ experiments/ scripts/ tests/
       - name: Run unit & regression tests
         run: pytest -v -rs
-      - name: Verify non-editable wheel install outside repo root
+      - name: Verify non-editable wheel install outside repo root (base + offline + Chai-1 CLI)
         run: |
           python -m pip install --no-deps --no-build-isolation --force-reinstall .
           TMP_CWD=$(mktemp -d)
           cp examples/sample_antibodies.csv "$TMP_CWD/sample.csv"
           (cd "$TMP_CWD" && abagscreen-predict --list_targets && \
            abagscreen-predict --input sample.csv --targets EBV_gB --skip_stage1 \
-             --emit_boltz_dir "$TMP_CWD/b2" --emit_decoy_gfp --emit_chai1_dir "$TMP_CWD/c1")
+             --single_sequence_msa --emit_boltz_dir "$TMP_CWD/b2" --emit_decoy_gfp --emit_chai1_dir "$TMP_CWD/c1" && \
+           abagscreen-chai1 --help >/dev/null)
           test -f "$TMP_CWD/stage2_manifest.csv"
+          test -f "$TMP_CWD/stage2_decoys_manifest.csv"
+          grep -q "msa: empty" "$TMP_CWD/b2/"*.yaml
+          bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets EBV_gB \
+            --out_dir "$TMP_CWD/dry_off" --single_sequence_msa --dry_run >/dev/null
+          CHAI1_PY=python bash scripts/run_pipeline.sh --input examples/sample_antibodies.csv --targets EBV_gB \
+            --out_dir "$TMP_CWD/dry_dual" --single_sequence_msa --with_chai1 --skip_stage1 --dry_run >/dev/null
           rm -rf "$TMP_CWD"
           python -m pip install --no-deps --no-build-isolation -e .
       - name: Run repository integrity checks

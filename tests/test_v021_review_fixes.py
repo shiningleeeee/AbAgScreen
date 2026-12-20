@@ -281,14 +281,14 @@ class TestV021ReviewFixes(unittest.TestCase):
             self.assertIn("--use_msa_server", r_help.stdout)
             self.assertIn("--no_msa_server", r_help.stdout)
 
-            # Default dry-run MUST NOT include --use_msa_server and MUST redact --custom_ag secret
+            # Offline dry-run MUST NOT include --use_msa_server and MUST redact --custom_ag secret
             secret = "SECRETPRIVATEANTIGENSEQUENCEZZZ"
             r_def = subprocess.run(
                 [
                     bash, "scripts/run_pipeline.sh",
                     "--input", "examples/sample_antibodies.csv",
                     "--custom_ag", secret,
-                    "--out_dir", f"{td}/r1", "--dry_run",
+                    "--out_dir", f"{td}/r1", "--single_sequence_msa", "--dry_run",
                 ],
                 cwd=str(ROOT), capture_output=True, text=True,
             )

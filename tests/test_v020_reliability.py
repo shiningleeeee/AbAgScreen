@@ -446,19 +446,19 @@ class TestV020Reliability(unittest.TestCase):
         if not bash:
             self.skipTest("usable bash not available on PATH")
         with tempfile.TemporaryDirectory() as td:
-            # Single-model mode (--with_chai1 omitted) MUST exit 0 under set -e
+            # Single-model offline mode (--with_chai1 omitted, --single_sequence_msa) MUST exit 0 under set -e
             r1 = subprocess.run(
                 [bash, "scripts/run_pipeline.sh", "--input", "examples/sample_antibodies.csv",
-                 "--targets", "EBV_gB", "--out_dir", f"{td}/r1", "--dry_run"],
+                 "--targets", "EBV_gB", "--out_dir", f"{td}/r1", "--single_sequence_msa", "--dry_run"],
                 cwd=str(ROOT), capture_output=True, text=True,
             )
             self.assertEqual(r1.returncode, 0, f"Single-model dry_run failed: {r1.stderr}")
 
-            # Dual-model mode (--with_chai1) MUST exit 0 when CHAI1_PY is set
+            # Dual-model offline mode (--with_chai1) MUST exit 0 when CHAI1_PY is set
             env = {**__import__("os").environ, "CHAI1_PY": "python"}
             r2 = subprocess.run(
                 [bash, "scripts/run_pipeline.sh", "--input", "examples/sample_antibodies.csv",
-                 "--targets", "EBV_gB", "--out_dir", f"{td}/r2", "--with_chai1", "--skip_stage1", "--dry_run"],
+                 "--targets", "EBV_gB", "--out_dir", f"{td}/r2", "--with_chai1", "--skip_stage1", "--single_sequence_msa", "--dry_run"],
                 cwd=str(ROOT), env=env, capture_output=True, text=True,
             )
             self.assertEqual(r2.returncode, 0, f"Dual-model dry_run failed: {r2.stderr}")

@@ -14,12 +14,18 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+try:
+    from abagscreen.predict_v3 import panel_rank_blend_50_50 as _shared_panel_rank_blend
+except Exception:
+    _shared_panel_rank_blend = None
 
 
 def rankdata_average(x: np.ndarray) -> np.ndarray:
@@ -64,6 +70,89 @@ def panel_norm_rank(panels: list[str], vals: np.ndarray) -> np.ndarray:
         arr_idx = np.asarray(idxs, dtype=np.int32)
         out[arr_idx] = norm_rank(vals[arr_idx])
     return out
+
+
+def panel_rank_blend_exact(panels: list[str], a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact 50/50 within-panel rank blend sharing predict_v3's 8-decimal tie-preserving rounding."""
+    if _shared_panel_rank_blend is not None:
+        return _shared_panel_rank_blend(panels, a, b)
+    return np.round(0.5 * (panel_norm_rank(panels, a) + panel_norm_rank(panels, b)), 8)
+
+
+def summarize_panel_counts(rows: list[dict]) -> dict[str, dict[str, int]]:
+    by_p: dict[str, list[int]] = defaultdict(list)
+    for r in rows:
+        by_p[str(r["panel"])].append(int(r["label"]))
+    return {
+        p: {"n_rows": len(v), "n_pos": int(sum(v)), "n_neg": int(len(v) - sum(v))}
+        for p, v in sorted(by_p.items())
+    }
+
+
+def summarize_stage1_funnel_recall(panel24_csv: Path) -> dict:
+    """Evaluate 50%-budget Stage-1 funnel recall on the historical 24-row C1 panel (Item 08)."""
+    rows = list(csv.DictReader(panel24_csv.open(encoding="utf-8")))
+    by_p: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_p[str(r["panel"])].append(r)
+
+    per_panel = {}
+    per_pos_trace = []
+    tot_n, tot_budget, tot_pos, tot_kept = 0, 0, 0, 0
+    strat_rand_exp = 0.0
+    for pnl, grp in by_p.items():
+        ranked = sorted(grp, key=lambda r: float(r["v3_hybrid_prob"]), reverse=True)
+        n = len(ranked)
+        budget = n // 2
+        n_pos = sum(int(r["label"]) for r in ranked)
+        kept_pos = sum(int(r["label"]) for r in ranked[:budget])
+        rand_exp = n_pos * (budget / max(1, n))
+        per_panel[pnl] = {
+            "n_candidates": n,
+            "budget": budget,
+            "total_positives": n_pos,
+            "kept_positives": kept_pos,
+            "dropped_positives": n_pos - kept_pos,
+            "recall": round(kept_pos / max(1, n_pos), 4),
+            "kept_precision": round(kept_pos / max(1, budget), 4),
+            "stratified_random_expected": round(rand_exp, 4),
+            "note": "synthetic cross-virus mismatched negatives (zero-shot Stage 1)",
+        }
+        for rank_1, r in enumerate(ranked, start=1):
+            if int(r["label"]) == 1:
+                per_pos_trace.append({
+                    "panel": pnl,
+                    "ab_name": r["ab_name"],
+                    "cutoff_status": r["cutoff_status"],
+                    "v3_hybrid_prob": round(float(r["v3_hybrid_prob"]), 4),
+                    "stage1_rank": rank_1,
+                    "budget": budget,
+                    "passed_stage1_50pct": bool(rank_1 <= budget),
+                    "dropped_at": None if rank_1 <= budget else "stage1_50pct_cutoff",
+                })
+        tot_n += n
+        tot_budget += budget
+        tot_pos += n_pos
+        tot_kept += kept_pos
+        strat_rand_exp += rand_exp
+
+    return {
+        "source_table": "results/tables/stage1_vs_stage2_24panel.csv",
+        "budget_rule": "top_50pct_per_panel_by_v3_hybrid_prob_retrospective_example",
+        "total_candidates": tot_n,
+        "total_budget": tot_budget,
+        "total_positives": tot_pos,
+        "total_kept_positives": tot_kept,
+        "total_dropped_positives": tot_pos - tot_kept,
+        "recall": round(tot_kept / max(1, tot_pos), 4),
+        "kept_precision": round(tot_kept / max(1, tot_budget), 4),
+        "stratified_random_expected": round(strat_rand_exp, 4),
+        "enrichment_vs_random": round(tot_kept / max(1e-9, strat_rand_exp), 4),
+        "n_failed": 0,
+        "negative_type": "cross_virus_mismatched_hard_negatives_only",
+        "per_panel": per_panel,
+        "per_positive_trace": per_pos_trace,
+    }
 
 
 def summarize_cluster_composition(y: np.ndarray, clusters: list[str]) -> dict[str, int]:
@@ -119,6 +208,7 @@ def paired_cluster_bootstrap(
             "ci_lo": round(float(np.percentile(ab[ok], 2.5)), 4),
             "ci_hi": round(float(np.percentile(ab[ok], 97.5)), 4),
             "delta_vs_b2": round(pt - a_base_pt, 4),
+            "delta_vs_base": round(pt - a_base_pt, 4),
             "delta_ci_lo": round(float(np.percentile(diff, 2.5)), 4),
             "delta_ci_hi": round(float(np.percentile(diff, 97.5)), 4),
             "p_two_sided": round(p, 4),
@@ -203,15 +293,21 @@ def summarize_epitopes(ep_csv: Path) -> dict:
 def main() -> None:
     merged_csv = ROOT / "results/tables/grand52_boltz2_chai1_merged.csv"
     ep_csv = ROOT / "results/tables/grand52_epitope_head_to_head.csv"
+    panel24_csv = ROOT / "results/tables/stage1_vs_stage2_24panel.csv"
     out_json = ROOT / "results/tables/grand52_cluster_bootstrap_audit.json"
 
     rows = list(csv.DictReader(merged_csv.open(encoding="utf-8")))
+    all_pre_abs = {r["ab_key"] for r in rows if r["cutoff_status"].startswith("pre_")}
+    new28_rows = [r for r in rows if r["cohort"] == "NEW_28"]
+    new28_pre_abs = {r["ab_key"] for r in new28_rows if r["cutoff_status"].startswith("pre_")}
     subsets = {
         "C1_24": [r for r in rows if r["cohort"] == "C1_24"],
-        "NEW_28": [r for r in rows if r["cohort"] == "NEW_28"],
+        "NEW_28": new28_rows,
         "GRAND_52": rows,
         "GRAND_POST_45": [r for r in rows if not r["cutoff_status"].startswith("pre_")],
-        "NEW_POST_23": [r for r in rows if r["cohort"] == "NEW_28" and not r["cutoff_status"].startswith("pre_")],
+        "NEW_POST_23": [r for r in new28_rows if not r["cutoff_status"].startswith("pre_")],
+        "GRAND_POST_40_AB_EXCL": [r for r in rows if r["ab_key"] not in all_pre_abs],
+        "NEW_POST_18_AB_EXCL": [r for r in new28_rows if r["ab_key"] not in new28_pre_abs],
     }
 
     audit = {
@@ -226,12 +322,15 @@ def main() -> None:
             "Antibody-cluster bootstrap resamples unique ab_key clusters with replacement and retains all rows "
             "per cluster (allowing variable cluster sizes). Because panels also share target antigens, "
             "leave-one-panel-out sensitivity is reported alongside cluster bootstrap. For post-cutoff subsets, "
-            "both fixed full-panel ranks (`ens_prank_best`) and ranks recomputed strictly within the retained "
-            "subset (`ens_prank_best_subset_recomputed`) are reported."
+            "both historical row-level exclusion (GRAND_POST_45, NEW_POST_23) and strict antibody-level exclusion "
+            "(GRAND_POST_40_AB_EXCL, NEW_POST_18_AB_EXCL, 0 residual pre-cutoff antibodies) are reported, "
+            "together with single-model within-panel rank baselines (b2_panel_rank_best, c1_panel_rank_best) "
+            "using the same 8-decimal tie-preserving rounding rule as predict_v3.fuse_dual_model_scores."
         ),
         "cohorts": {},
         "leave_one_panel_out_grand52": {},
         "epitope_top1_vs_oracle4": summarize_epitopes(ep_csv),
+        "stage1_budgeted_recall_c1_24": summarize_stage1_funnel_recall(panel24_csv),
     }
 
     print("=== Antibody-Cluster Bootstrap (10,000x, cluster=ab_key) vs Row Bootstrap ===")
@@ -243,16 +342,20 @@ def main() -> None:
         b2_mean = np.array([float(r["iptm_mean"]) for r in sub])
         c1_best = np.array([float(r["c1_iptm_best"]) for r in sub])
         c1_mean = np.array([float(r["c1_iptm_mean"]) for r in sub])
+        b2_prank = np.round(panel_norm_rank(panels, b2_best), 8)
+        c1_prank = np.round(panel_norm_rank(panels, c1_best), 8)
         prank_best = np.array([float(r["ens_prank_best"]) for r in sub])
         prank_mean = np.array([float(r["ens_prank_mean"]) for r in sub])
-        prank_best_recomp = 0.5 * (panel_norm_rank(panels, b2_best) + panel_norm_rank(panels, c1_best))
-        prank_mean_recomp = 0.5 * (panel_norm_rank(panels, b2_mean) + panel_norm_rank(panels, c1_mean))
-        pooled_rank_best = 0.5 * (norm_rank(b2_best) + norm_rank(c1_best))
+        prank_best_recomp = panel_rank_blend_exact(panels, b2_best, c1_best)
+        prank_mean_recomp = panel_rank_blend_exact(panels, b2_mean, c1_mean)
+        pooled_rank_best = np.round(0.5 * (norm_rank(b2_best) + norm_rank(c1_best)), 8)
 
         cands = {
             "b2_iptm_best": b2_best,
+            "b2_panel_rank_best": b2_prank,
             "b2_iptm_mean": b2_mean,
             "c1_iptm_best": c1_best,
+            "c1_panel_rank_best": c1_prank,
             "c1_iptm_mean": c1_mean,
             "ens_prank_best": prank_best,
             "ens_prank_mean": prank_mean,
@@ -261,15 +364,22 @@ def main() -> None:
             "ens_pooled_rank_best": pooled_rank_best,
         }
         cl_res = paired_cluster_bootstrap(y, clusters, b2_best, cands, n_boot=10000, seed=42)
+        cl_res_vs_pr = paired_cluster_bootstrap(y, clusters, b2_prank, cands, n_boot=10000, seed=42)
         rw_res = paired_row_bootstrap(y, b2_best, cands, n_boot=10000, seed=42)
         comp = summarize_cluster_composition(y, clusters)
+        pre_res = len({r["ab_key"] for r in sub if r["ab_key"] in (new28_pre_abs if sname.startswith("NEW_") else all_pre_abs)})
         audit["cohorts"][sname] = {
             "cluster_label_composition": comp,
+            "panel_label_counts": summarize_panel_counts(sub),
+            "pre_cutoff_ab_residual": int(pre_res),
+            "n_failed": 0,
             "rank_scope_note": (
                 "ens_prank_best uses fixed full-panel ranks computed on all 52 rows before subsetting; "
-                "ens_prank_best_subset_recomputed recomputes within-panel ranks strictly inside this subset."
+                "b2_panel_rank_best, c1_panel_rank_best, and ens_prank_best_subset_recomputed recompute "
+                "within-panel ranks strictly inside this subset with 8-decimal rounding."
             ),
             "antibody_cluster_bootstrap": cl_res,
+            "antibody_cluster_bootstrap_vs_b2_panel_rank": cl_res_vs_pr,
             "row_bootstrap_reference": rw_res,
         }
 

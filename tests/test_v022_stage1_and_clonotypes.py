@@ -62,7 +62,7 @@ VL_BASE = "DIQMTQSPSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGT
 
 class TestV022Stage1AndClonotypes(unittest.TestCase):
     def test_version_alignment(self):
-        self.assertEqual(PKG_VERSION, "0.2.3")
+        self.assertEqual(PKG_VERSION, "0.2.4")
         self.assertEqual(CHAI1_RUNNER_VERSION, PKG_VERSION)
 
     def test_cdr_physchem_and_charge_complementarity(self):
@@ -204,7 +204,7 @@ class TestV022Stage1AndClonotypes(unittest.TestCase):
                     bash, "scripts/run_pipeline.sh",
                     "--input", "examples/sample_antibodies.csv",
                     "--targets", "EBV_gB",
-                    "--out_dir", f"{td}/r_def", "--dry_run",
+                    "--out_dir", f"{td}/r_def", "--single_sequence_msa", "--dry_run",
                 ],
                 cwd=str(ROOT), capture_output=True, text=True,
             )
@@ -220,7 +220,7 @@ class TestV022Stage1AndClonotypes(unittest.TestCase):
                     "--out_dir", f"{td}/r_v022",
                     "--dedup_clonotypes", "--clonotype_h3_id", "0.85",
                     "--idr_window_scan", "--idr_win_size", "60", "--idr_win_stride", "20",
-                    "--rank_by", "idr_win_dual_bg_margin", "--dry_run",
+                    "--rank_by", "idr_win_dual_bg_margin", "--single_sequence_msa", "--dry_run",
                 ],
                 cwd=str(ROOT), capture_output=True, text=True,
             )

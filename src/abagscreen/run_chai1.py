@@ -10,8 +10,157 @@ import argparse, gc, hashlib, json, re, shutil, time
 from pathlib import Path
 import numpy as np, pandas as pd
 
-CHAI1_RUNNER_VERSION = "0.2.3"
-ID_STR_COLUMNS = ("job_id", "panel", "ab_key", "input_digest", "runner_version")
+CHAI1_RUNNER_VERSION = "0.2.4"
+ID_STR_COLUMNS = (
+    "job_id", "panel", "ab_key", "sequence_digest", "chai1_config_digest",
+    "input_digest", "runner_version", "c1_best_pair_chains", "c1_score_ag_chains",
+    "c1_target_best_pair_chains",
+)
+
+
+def compute_chai1_sequence_digest(records: list[tuple[str, str]]) -> str:
+    """Compute canonical SHA-256 over (VH, VL, Ag chains), matching predict_v3.compute_sequence_digest."""
+    if len(records) < 3:
+        raise ValueError(f"Chai-1 FASTA must have >=3 protein records (VH, VL, Ag...), got {len(records)}.")
+    payload = {
+        "vh": str(records[0][1]).strip().upper(),
+        "vl": str(records[1][1]).strip().upper(),
+        "ag_chains": [str(s).strip().upper() for _, s in records[2:]],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _parse_score_ag_chains(raw) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.upper() == "ALL":
+            return None
+        items = [x.strip().upper() for x in re.split(r"[\s,]+", s) if x.strip()]
+    else:
+        items = [str(x).strip().upper() for x in raw if str(x).strip()]
+    if not items or items == ["ALL"]:
+        return None
+    out: list[str] = []
+    for cid in items:
+        if cid in ("A", "B"):
+            raise ValueError(f"--score_ag_chains must contain antigen chain IDs (not antibody chain {cid!r}).")
+        if cid not in out:
+            out.append(cid)
+    return out or None
+
+
+def score_chai1_sample_metrics(
+    pcm: np.ndarray,
+    pae: np.ndarray,
+    pde: np.ndarray,
+    chain_lens: list[int],
+    score_ag_chains: list[str] | str | None = None,
+) -> dict:
+    """Compute full-complex (all Ag chains) and optional target-chain-scoped Chai-1 interface metrics."""
+    pcm_a = np.asarray(pcm, dtype=np.float64)
+    pae_a = np.asarray(pae, dtype=np.float64)
+    pde_a = np.asarray(pde, dtype=np.float64)
+    if len(chain_lens) < 3:
+        raise ValueError(f"Expected >=3 chain lengths (VH, VL, Ag...), got {len(chain_lens)}.")
+    nag = len(chain_lens) - 2
+    nab = int(chain_lens[0] + chain_lens[1])
+    ag_cids = [chr(ord("C") + i) for i in range(nag)]
+    ab_cids = ("A", "B")
+
+    # Residue spans for each antigen chain
+    ag_spans: dict[str, tuple[int, int]] = {}
+    cur = nab
+    for cid, clen in zip(ag_cids, chain_lens[2:]):
+        ag_spans[cid] = (cur, cur + int(clen))
+        cur += int(clen)
+
+    # Full-complex cross-interface ipTM across all antigen protein chains
+    best_ip, best_pair = -np.inf, ""
+    for a in (0, 1):
+        for gi, cid in enumerate(ag_cids):
+            g = 2 + gi
+            v = 0.5 * (float(pcm_a[a, g]) + float(pcm_a[g, a]))
+            if np.isfinite(v) and v > best_ip:
+                best_ip = v
+                best_pair = f"{ab_cids[a]}-{cid}"
+    if not np.isfinite(best_ip):
+        best_ip = float("nan")
+
+    def _pae_pde_for_indices(ag_idx: np.ndarray) -> tuple[float, float, float]:
+        if len(ag_idx) == 0 or nab <= 0:
+            return float("nan"), float("nan"), float("nan")
+        sub_pae = 0.5 * (pae_a[:nab, ag_idx] + pae_a[ag_idx, :nab].T)
+        sub_pde = 0.5 * (pde_a[:nab, ag_idx] + pde_a[ag_idx, :nab].T)
+        fl = np.sort(sub_pae.ravel())
+        return float(fl[0]), float(fl[:min(10, len(fl))].mean()), float(sub_pde.min())
+
+    all_ag_idx = np.arange(nab, cur, dtype=np.int64)
+    min_pae, t10_pae, min_pde = _pae_pde_for_indices(all_ag_idx)
+
+    out = {
+        "ip": float(best_ip),
+        "best_pair": best_pair,
+        "ag_chain_ids": ",".join(ag_cids),
+        "pae": min_pae,
+        "t10": t10_pae,
+        "pde": min_pde,
+    }
+
+    target_cids = _parse_score_ag_chains(score_ag_chains)
+    if target_cids is not None:
+        missing = [c for c in target_cids if c not in ag_spans]
+        if missing:
+            raise ValueError(f"Requested --score_ag_chains {missing} not present in complex antigen chains {ag_cids}.")
+        t_ip, t_pair = -np.inf, ""
+        for a in (0, 1):
+            for cid in target_cids:
+                g = 2 + ag_cids.index(cid)
+                v = 0.5 * (float(pcm_a[a, g]) + float(pcm_a[g, a]))
+                if np.isfinite(v) and v > t_ip:
+                    t_ip = v
+                    t_pair = f"{ab_cids[a]}-{cid}"
+        if not np.isfinite(t_ip):
+            t_ip = float("nan")
+        t_idx = np.concatenate([np.arange(ag_spans[c][0], ag_spans[c][1], dtype=np.int64) for c in target_cids])
+        t_pae, t_t10, t_pde = _pae_pde_for_indices(t_idx)
+        out.update({
+            "target_ip": float(t_ip),
+            "target_best_pair": t_pair,
+            "target_pae": t_pae,
+            "target_t10": t_t10,
+            "target_pde": t_pde,
+        })
+    return out
+
+
+def compute_chai1_config_digest(
+    recycles: int,
+    steps: int,
+    samples: int,
+    seed: int,
+    use_esm_embeddings: bool,
+    use_msa_server: bool,
+    max_unpaired: int = 8192,
+    score_ag_chains: list[str] | str | None = None,
+    msa_digests: dict[str, str] | None = None,
+    runner_version: str = CHAI1_RUNNER_VERSION,
+) -> str:
+    """Compute SHA-256 over Chai-1 inference config, MSA conversion parameters, and source MSA digests."""
+    payload = {
+        "runner_version": str(runner_version),
+        "recycles": int(recycles),
+        "steps": int(steps),
+        "samples": int(samples),
+        "seed": int(seed),
+        "use_esm_embeddings": bool(use_esm_embeddings),
+        "use_msa_server": bool(use_msa_server),
+        "max_unpaired": int(max_unpaired),
+        "score_ag_chains": _parse_score_ag_chains(score_ag_chains) or "ALL",
+        "msa_digests": msa_digests or {},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def compute_chai1_job_digest(
@@ -23,8 +172,11 @@ def compute_chai1_job_digest(
     use_esm_embeddings: bool,
     use_msa_server: bool,
     runner_version: str = CHAI1_RUNNER_VERSION,
+    max_unpaired: int = 8192,
+    score_ag_chains: list[str] | str | None = None,
+    msa_digests: dict[str, str] | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 digest over FASTA sequences, inference config, and runner version."""
+    """Compute a deterministic SHA-256 digest over FASTA sequences, inference config, MSA provenance, and runner version."""
     payload = {
         "runner_version": str(runner_version),
         "records": [[str(h), str(s).strip().upper()] for h, s in records],
@@ -35,6 +187,10 @@ def compute_chai1_job_digest(
         "use_esm_embeddings": bool(use_esm_embeddings),
         "use_msa_server": bool(use_msa_server),
     }
+    if max_unpaired != 8192 or score_ag_chains is not None or msa_digests:
+        payload["max_unpaired"] = int(max_unpaired)
+        payload["score_ag_chains"] = _parse_score_ag_chains(score_ag_chains) or "ALL"
+        payload["msa_digests"] = msa_digests or {}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -96,20 +252,46 @@ def read_fasta_records(fp: Path) -> list[tuple[str, str]]:
     if hdr is not None: recs.append((hdr, "".join(buf).upper()))
     return recs
 
-def convert_boltz_csv_to_aligned_pqt(csv_p: Path, out_dir: Path, pair_prefix: str | None = None,
-                                     max_unpaired: int = 8192, overwrite: bool = False) -> Path:
-    df = pd.read_csv(csv_p)
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def convert_boltz_csv_to_aligned_pqt(
+    csv_p: Path,
+    out_dir: Path,
+    pair_prefix: str | None = None,
+    max_unpaired: int = 8192,
+    overwrite: bool = False,
+    out_path: Path | None = None,
+) -> Path:
+    csv_path = Path(csv_p)
+    src_sha = _file_sha256(csv_path)
+    df = pd.read_csv(csv_path)
     if not {"key", "sequence"}.issubset(df.columns):
-        raise ValueError(f"Expected (key, sequence) columns in {csv_p}")
+        raise ValueError(f"Expected (key, sequence) columns in {csv_path}")
     qseq = str(df.iloc[0]["sequence"]).strip().upper()
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_p = out_dir / seq_sha256_basename(qseq)
-    if out_p.exists() and not overwrite:
-        return out_p
+    out_p = Path(out_path) if out_path is not None else (out_dir / seq_sha256_basename(qseq))
+    meta_p = out_p.with_name(out_p.name + ".meta.json")
+    expected_meta = {
+        "source_sha256": src_sha,
+        "pair_prefix": pair_prefix or "",
+        "max_unpaired": int(max_unpaired),
+        "query_sha256": hashlib.sha256(qseq.encode("utf-8")).hexdigest(),
+    }
+    if out_p.exists() and not overwrite and meta_p.exists():
+        try:
+            prev_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            if prev_meta == expected_meta:
+                return out_p
+        except Exception:
+            pass
     seqs, srcs, pkeys, comms, n_unp = [qseq], ["query"], [""], ["query"], 0
     for row in df.iloc[1:].itertuples(index=False):
         k, s = int(row.key), str(row.sequence).strip()
-        if not s: continue
+        if not s:
+            continue
         if k > 0 and pair_prefix is not None:
             seqs.append(s); srcs.append("uniprot"); pkeys.append(f"{pair_prefix}_{k}"); comms.append("")
         elif n_unp < max_unpaired:
@@ -121,31 +303,117 @@ def convert_boltz_csv_to_aligned_pqt(csv_p: Path, out_dir: Path, pair_prefix: st
         "pairing_key": pd.Series(pkeys, dtype="string"),
         "comment": pd.Series(comms, dtype="string"),
     }).to_parquet(out_p, index=False)
+    meta_p.write_text(json.dumps(expected_meta, sort_keys=True) + "\n", encoding="utf-8")
     return out_p
 
-def index_and_convert_boltz_msas(boltz_msa_dir: Path, msa_out_dir: Path, fastas: list[Path], max_unpaired: int = 8192) -> int:
-    seq_to_csv: dict[str, Path] = {}
-    for cp in sorted(boltz_msa_dir.rglob("*.csv")):
+
+def prepare_chai1_job_msas(
+    boltz_msa_dir: Path,
+    msa_out_dir: Path,
+    fastas: list[Path],
+    max_unpaired: int = 8192,
+) -> dict[str, dict]:
+    """Build order-independent, context-isolated per-job Chai-1 MSA directories from Boltz-2 `.csv` MSAs.
+
+    Pairing keys are derived deterministically from sequence content (`sha256(vh|vl)` / `sha256(ag0|ag1|...)`)
+    rather than task iteration order, and each job receives its own isolated `by_job/<job_id>/` directory
+    populated from a content-addressed `_blobs/` cache keyed by `(seq, source_sha256, pair_prefix, max_unpaired)`.
+    """
+    msa_root = Path(msa_out_dir).resolve()
+    blob_dir = msa_root / "_blobs"
+    by_job_root = msa_root / "by_job"
+    blob_dir.mkdir(parents=True, exist_ok=True)
+    by_job_root.mkdir(parents=True, exist_ok=True)
+
+    seq_to_csv: dict[str, tuple[Path, str]] = {}
+    for cp in sorted(Path(boltz_msa_dir).rglob("*.csv")):
         try:
             with open(cp, encoding="utf-8") as fh:
-                if not fh.readline().strip().lower().startswith("key,sequence"): continue
+                if not fh.readline().strip().lower().startswith("key,sequence"):
+                    continue
                 parts = fh.readline().strip().split(",", 1)
                 if len(parts) == 2 and len(parts[1]) >= 20:
-                    seq_to_csv.setdefault(parts[1].strip().upper(), cp)
+                    qseq = parts[1].strip().upper()
+                    if qseq not in seq_to_csv:
+                        seq_to_csv[qseq] = (cp, _file_sha256(cp))
         except Exception:
             continue
-    conv, ab_ids = set(), {}
+
+    job_msas: dict[str, dict] = {}
     for fp in fastas:
         recs = read_fasta_records(fp)
-        if len(recs) < 3: continue
+        if len(recs) < 3:
+            continue
+        jid = fp.stem
         vh, vl, ags = recs[0][1], recs[1][1], [s for _, s in recs[2:]]
-        apref = ab_ids.setdefault((vh, vl), f"ab{len(ab_ids):04d}")
-        for s in (vh, vl):
-            if s in seq_to_csv: conv.add(convert_boltz_csv_to_aligned_pqt(seq_to_csv[s], msa_out_dir, apref, max_unpaired))
-        gpref = f"ag_{hashlib.sha1(('|'.join(ags)).encode()).hexdigest()[:8]}" if len(ags) > 1 else None
-        for s in ags:
-            if s in seq_to_csv: conv.add(convert_boltz_csv_to_aligned_pqt(seq_to_csv[s], msa_out_dir, gpref, max_unpaired))
-    return len(conv)
+        apref = f"ab_{hashlib.sha256(f'{vh}|{vl}'.encode('utf-8')).hexdigest()[:12]}"
+        gpref = f"ag_{hashlib.sha256('|'.join(ags).encode('utf-8')).hexdigest()[:12]}" if len(ags) > 1 else None
+
+        job_dir = by_job_root / jid
+        job_dir.mkdir(parents=True, exist_ok=True)
+        for stale in job_dir.glob("*.aligned.pqt"):
+            stale.unlink()
+
+        chain_specs: list[tuple[str, str, str | None]] = [("0", vh, apref), ("1", vl, apref)] + [
+            (str(2 + gi), s, gpref) for gi, s in enumerate(ags)
+        ]
+        msa_digests: dict[str, str] = {}
+        matched_any = False
+        for cidx, seq, pref in chain_specs:
+            hit = seq_to_csv.get(seq)
+            if hit is None:
+                continue
+            csv_p, src_sha = hit
+            cache_key = hashlib.sha256(
+                f"{hashlib.sha256(seq.encode('utf-8')).hexdigest()}|{src_sha}|{pref or ''}|{int(max_unpaired)}".encode("utf-8")
+            ).hexdigest()[:24]
+            blob_p = blob_dir / f"{cache_key}.aligned.pqt"
+            convert_boltz_csv_to_aligned_pqt(
+                csv_p, blob_dir, pair_prefix=pref, max_unpaired=max_unpaired, out_path=blob_p
+            )
+            dst_p = job_dir / seq_sha256_basename(seq)
+            if dst_p.exists():
+                dst_p.unlink()
+            shutil.copy2(blob_p, dst_p)
+            msa_digests[cidx] = cache_key
+            matched_any = True
+
+        job_msas[jid] = {
+            "msa_dir": job_dir if matched_any else None,
+            "msa_digests": msa_digests,
+        }
+    return job_msas
+
+
+def index_and_convert_boltz_msas(boltz_msa_dir: Path, msa_out_dir: Path, fastas: list[Path], max_unpaired: int = 8192) -> int:
+    job_msas = prepare_chai1_job_msas(boltz_msa_dir, msa_out_dir, fastas, max_unpaired=max_unpaired)
+    uniq_blobs = {dig for info in job_msas.values() for dig in info["msa_digests"].values()}
+    return len(uniq_blobs)
+
+def build_chai1_offload_wrapper(base_wrapper_cls, mod, dev, empty_cache_fn=None):
+    """Wrap a Chai-1 TorchScript component so it moves to GPU only during forward().
+
+    Stores an explicit reference (`self._wrapped_mod`) rather than assuming the upstream
+    `ModuleWrapper` attribute name (`jit_module` in `chai_lab==0.6.1`).
+    """
+    class _OffloadWrapper(base_wrapper_cls):
+        def __init__(self, m, target_dev):
+            super().__init__(m)
+            self._wrapped_mod = m
+            self._target_device = target_dev
+
+        def forward(self, *f_args, **f_kwargs):
+            target_dev = f_kwargs.get("move_to_device") or self._target_device
+            self._wrapped_mod.to(target_dev)
+            try:
+                return super().forward(*f_args, **f_kwargs)
+            finally:
+                self._wrapped_mod.to("cpu")
+                if empty_cache_fn is not None:
+                    empty_cache_fn()
+
+    return _OffloadWrapper(mod, dev)
+
 
 def _patch_chai_pandas3_compat() -> None:
     if int(pd.__version__.split(".", 1)[0]) < 3:
@@ -218,17 +486,34 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--recycles", type=int, default=3); ap.add_argument("--steps", type=int, default=75)
     ap.add_argument("--samples", type=int, default=4); ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda:0"); ap.add_argument("--convert_msa_only", action="store_true")
+    ap.add_argument("--score_ag_chains", default=None,
+                    help="Optional comma-separated antigen chain IDs (e.g., 'C' or 'C,D') for target-chain-scoped columns alongside all-antigen metrics")
     ap.add_argument("--offload_modules", action="store_true",
                     help="Move TorchScript modules back to CPU after each forward call to reduce peak VRAM")
     args = ap.parse_args(argv)
+    target_ag_chains = _parse_score_ag_chains(args.score_ag_chains)
 
     fastas = ([Path(args.fasta)] if args.fasta else []) + (sorted(Path(args.fasta_dir).glob("*.fasta")) if args.fasta_dir else [])
     if not fastas: raise ValueError("Provide --fasta or --fasta_dir with .fasta files.")
     msa_dir = Path(args.msa_dir).resolve() if args.msa_dir else None
+    job_msa_map: dict[str, dict] = {}
     if args.boltz_msa_dir:
         cd = Path(args.msa_cache_dir).resolve()
-        print(f"Converted/verified {index_and_convert_boltz_msas(Path(args.boltz_msa_dir), cd, fastas, args.max_unpaired)} .aligned.pqt MSAs -> {cd}")
-        msa_dir = cd
+        job_msa_map = prepare_chai1_job_msas(Path(args.boltz_msa_dir), cd, fastas, args.max_unpaired)
+        n_uniq = len({dig for info in job_msa_map.values() for dig in info["msa_digests"].values()})
+        print(f"Prepared {n_uniq} context-isolated .aligned.pqt MSA blob(s) across {len(job_msa_map)} job(s) -> {cd}")
+    elif msa_dir is not None and msa_dir.exists():
+        # Include existing static msa_dir file hashes per job for resume provenance
+        for fp in fastas:
+            recs = read_fasta_records(fp)
+            if len(recs) < 3:
+                continue
+            digs = {}
+            for ci, (_, seq) in enumerate(recs):
+                cand = msa_dir / seq_sha256_basename(seq)
+                if cand.exists():
+                    digs[str(ci)] = _file_sha256(cand)[:24]
+            job_msa_map[fp.stem] = {"msa_dir": msa_dir, "msa_digests": digs}
     if args.convert_msa_only: return
 
     import torch, chai_lab.chai1 as c1
@@ -236,27 +521,16 @@ def main(argv: list[str] | None = None) -> None:
     offload_state = {"enabled": bool(args.offload_modules)}
     cache: dict[str, torch.jit.ScriptModule] = {}
 
-    class _OffloadWrapper(c1.ModuleWrapper):
-        """Move each TorchScript component to GPU only during forward() to save VRAM."""
-        def __init__(self, mod: torch.jit.ScriptModule, dev: torch.device):
-            super().__init__(mod)
-            self._target_device = dev
-
-        def forward(self, *f_args, **f_kwargs):
-            self.module.to(self._target_device)
-            try:
-                return super().forward(*f_args, **f_kwargs)
-            finally:
-                self.module.to("cpu")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+    def _empty_cuda_cache() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _cached_load(k: str, dev: torch.device):
         if k not in cache:
             torch.jit.set_fusion_strategy([("STATIC", 0), ("DYNAMIC", 0)])
             cache[k] = torch.jit.load(c1.chai1_component(k), map_location="cpu")
         if offload_state["enabled"]:
-            return _OffloadWrapper(cache[k], dev)
+            return build_chai1_offload_wrapper(c1.ModuleWrapper, cache[k], dev, empty_cache_fn=_empty_cuda_cache)
         return c1.ModuleWrapper(cache[k].to(dev))
 
     c1.load_exported = _cached_load
@@ -272,12 +546,19 @@ def main(argv: list[str] | None = None) -> None:
             (
                 sum(len(s) for _, s in rc),
                 fp,
-                len(rc[0][1]),
-                len(rc[1][1]),
-                len(rc) - 2,
+                [len(s) for _, s in rc],
+                compute_chai1_sequence_digest(rc),
+                compute_chai1_config_digest(
+                    args.recycles, args.steps, args.samples, args.seed,
+                    args.use_esm_embeddings, args.use_msa_server,
+                    max_unpaired=args.max_unpaired, score_ag_chains=target_ag_chains,
+                    msa_digests=job_msa_map.get(fp.stem, {}).get("msa_digests"),
+                ),
                 compute_chai1_job_digest(
                     rc, args.recycles, args.steps, args.samples, args.seed,
                     args.use_esm_embeddings, args.use_msa_server,
+                    max_unpaired=args.max_unpaired, score_ag_chains=target_ag_chains,
+                    msa_digests=job_msa_map.get(fp.stem, {}).get("msa_digests"),
                 ),
             )
             for fp in fastas
@@ -308,28 +589,29 @@ def main(argv: list[str] | None = None) -> None:
     if rows or (existing_df is not None and len(rows) != len(existing_df)):
         pd.DataFrame(rows).to_csv(out_csv, index=False)
 
-    def _batch(fp, sd, ns, seed, nab, nag):
+    def _batch(fp, sd, ns, seed, chain_lens, job_msa_dir):
         if sd.exists(): shutil.rmtree(sd)
         sd.mkdir(parents=True, exist_ok=True)
         cand = c1.run_inference(fasta_file=fp, output_dir=sd, use_esm_embeddings=args.use_esm_embeddings,
-                                use_msa_server=args.use_msa_server, msa_directory=msa_dir,
+                                use_msa_server=args.use_msa_server, msa_directory=job_msa_dir,
                                 num_trunk_recycles=args.recycles, num_diffn_timesteps=args.steps,
                                 num_diffn_samples=ns, seed=seed, device=args.device, low_memory=True)
         res = []
         for i, rd in enumerate(cand.ranking_data):
             pcm = rd.ptm_scores.per_chain_pair_iptm[0].detach().cpu().numpy()
-            cr = [0.5*(float(pcm[a,g])+float(pcm[g,a])) for a in (0,1) for g in range(2, 2+nag)]
             pae, pde = cand.pae[i].detach().cpu().numpy(), cand.pde[i].detach().cpu().numpy()
-            fl = np.sort((0.5*(pae[:nab,nab:]+pae[nab:,:nab].T)).ravel())
-            res.append({"ip": max(cr), "gip": float(rd.ptm_scores.interface_ptm[0]), "agg": float(rd.aggregate_score[0]),
-                        "pae": float(fl[0]), "t10": float(fl[:min(10,len(fl))].mean()),
-                        "pde": float((0.5*(pde[:nab,nab:]+pde[nab:,:nab].T)).min()),
-                        "clash": bool(rd.clash_scores.has_clash[0].item()) if hasattr(rd.clash_scores,"has_clash") else False,
-                        "cif": cand.cif_paths[i]})
+            met = score_chai1_sample_metrics(pcm, pae, pde, chain_lens, score_ag_chains=target_ag_chains)
+            met.update({
+                "gip": float(rd.ptm_scores.interface_ptm[0]),
+                "agg": float(rd.aggregate_score[0]),
+                "clash": bool(rd.clash_scores.has_clash[0].item()) if hasattr(rd.clash_scores, "has_clash") else False,
+                "cif": cand.cif_paths[i],
+            })
+            res.append(met)
         del cand; _offload(); return res
 
     t0 = time.time()
-    for tot, fp, vhl, vll, nag, digest in meta:
+    for tot, fp, chain_lens, seq_digest, cfg_digest, digest in meta:
         jid = fp.stem
         if jid in done: continue
         jt0 = time.time()
@@ -337,30 +619,50 @@ def main(argv: list[str] | None = None) -> None:
         if tot > 1024 and not offload_state["enabled"]:
             print(f"[WARN] {jid}: total length {tot} aa > 1024 enters Chai-1's 1536-token bucket; enabling module offload.", flush=True)
             offload_state["enabled"] = True
+        job_msa_dir = job_msa_map.get(jid, {}).get("msa_dir", msa_dir)
         try:
-            res, mode = _batch(fp, out_root/jid, args.samples, args.seed, vhl+vll, nag), f"{args.samples}x1"
-        except torch.cuda.OutOfMemoryError:
+            res, mode = _batch(fp, out_root/jid, args.samples, args.seed, chain_lens, job_msa_dir), f"{args.samples}x1"
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if not isinstance(exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(exc).lower():
+                raise
             _offload()
             offload_state["enabled"] = True
             h = max(1, args.samples//2)
-            res = _batch(fp, out_root/jid/"s0", h, args.seed, vhl+vll, nag) + (
-                  _batch(fp, out_root/jid/"s1", args.samples-h, args.seed+1, vhl+vll, nag) if args.samples > h else [])
+            res = _batch(fp, out_root/jid/"s0", h, args.seed, chain_lens, job_msa_dir) + (
+                  _batch(fp, out_root/jid/"s1", args.samples-h, args.seed+1, chain_lens, job_msa_dir) if args.samples > h else [])
             mode = f"{h}+{args.samples-h}"
         vram = torch.cuda.max_memory_allocated()/1e9 if torch.cuda.is_available() else 0.0
         ips = [x["ip"] for x in res]; bi = int(np.argmax(ips))
         pnl, abk = split_chai1_job_id(jid)
         sb, g85 = _cif_salt_gly(Path(res[bi]["cif"]), not any(k in pnl.upper() for k in ("EBNA1","DECOY_GFP")))
-        rows.append({"job_id": jid, "panel": pnl, "ab_key": abk, "input_digest": digest,
-                     "runner_version": CHAI1_RUNNER_VERSION, "tot_len": tot, "mode": mode, "sec": round(time.time()-jt0,1),
-                     "vram_gb": round(vram,2), "c1_iptm_best": round(ips[bi],4),
-                     "c1_iptm_top2": round(float(np.mean(sorted(ips, reverse=True)[:min(2,len(ips))])),4),
-                     "c1_iptm_mean": round(float(np.mean(ips)),4), "c1_n_ge_060": int(sum(v>=0.60 for v in ips)),
-                     "c1_global_iptm_best": round(res[bi]["gip"],4), "c1_agg_best": round(max(x["agg"] for x in res),4),
-                     "c1_min_pae_best": round(min(x["pae"] for x in res),3), "c1_top10_pae_best": round(min(x["t10"] for x in res),3),
-                     "c1_min_pde_best": round(min(x["pde"] for x in res),3),
-                     "c1_salt_bridges_best": int(sb) if not np.isnan(sb) else np.nan,
-                     "c1_gly_hit_85A_best": int(g85) if not np.isnan(g85) else np.nan,
-                     "c1_any_clash": int(any(x["clash"] for x in res)), "c1_iptm_all": ",".join(f"{v:.4f}" for v in ips)})
+        row = {
+            "job_id": jid, "panel": pnl, "ab_key": abk,
+            "sequence_digest": seq_digest, "chai1_config_digest": cfg_digest, "input_digest": digest,
+            "runner_version": CHAI1_RUNNER_VERSION, "tot_len": tot, "mode": mode, "sec": round(time.time()-jt0,1),
+            "vram_gb": round(vram,2), "c1_ag_chain_ids": res[bi]["ag_chain_ids"],
+            "c1_best_pair_chains": res[bi]["best_pair"], "c1_score_ag_chains": ",".join(target_ag_chains) if target_ag_chains else "ALL",
+            "c1_iptm_best": round(ips[bi],4),
+            "c1_iptm_top2": round(float(np.mean(sorted(ips, reverse=True)[:min(2,len(ips))])),4),
+            "c1_iptm_mean": round(float(np.mean(ips)),4), "c1_n_ge_060": int(sum(v>=0.60 for v in ips)),
+            "c1_global_iptm_best": round(res[bi]["gip"],4), "c1_agg_best": round(max(x["agg"] for x in res),4),
+            "c1_min_pae_best": round(min(x["pae"] for x in res),3), "c1_top10_pae_best": round(min(x["t10"] for x in res),3),
+            "c1_min_pde_best": round(min(x["pde"] for x in res),3),
+            "c1_salt_bridges_best": int(sb) if not np.isnan(sb) else np.nan,
+            "c1_gly_hit_85A_best": int(g85) if not np.isnan(g85) else np.nan,
+            "c1_any_clash": int(any(x["clash"] for x in res)), "c1_iptm_all": ",".join(f"{v:.4f}" for v in ips),
+        }
+        if target_ag_chains is not None:
+            tips = [x["target_ip"] for x in res]
+            tbi = int(np.argmax(tips))
+            row.update({
+                "c1_target_iptm_best": round(tips[tbi], 4),
+                "c1_target_iptm_top2": round(float(np.mean(sorted(tips, reverse=True)[:min(2, len(tips))])), 4),
+                "c1_target_iptm_mean": round(float(np.mean(tips)), 4),
+                "c1_target_best_pair_chains": res[tbi]["target_best_pair"],
+                "c1_target_min_pae_best": round(min(x["target_pae"] for x in res), 3),
+                "c1_target_top10_pae_best": round(min(x["target_t10"] for x in res), 3),
+            })
+        rows.append(row)
         done.add(jid); pd.DataFrame(rows).to_csv(out_csv, index=False)
         print(f"[{len(done):02d}/{len(meta)}] {jid:34s} L={tot:4d} c1={ips[bi]:.4f} {mode} {time.time()-jt0:5.1f}s {vram:.1f}GB", flush=True)
     print(f"Done {len(done)}/{len(meta)} Chai-1 runs in {(time.time()-t0)/60:.1f} min -> {out_csv}")

@@ -29,6 +29,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pickle
 import sys
@@ -66,6 +67,12 @@ except ImportError:
 
 FEATURE_SPEC_V3 = "paired_igbert_esm2_v3"
 HEAD_PARAM_NAMES = ("ab_net.6.weight", "ab_net.6.bias", "scale", "bias")
+
+
+def compute_target_seq_sha256(ag_str: str) -> str:
+    """Compute canonical SHA-256 digest of a cleaned '|'-joined antigen sequence string."""
+    cleaned = "|".join(clean_seq(c) for c in str(ag_str).split("|") if str(c).strip())
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
 def validate_binary_labels(values, source: str = "input", allow_numeric_exact_float: bool = False) -> np.ndarray:
@@ -472,7 +479,8 @@ def main(argv: list[str] | None = None):
         if args.target not in refs:
             raise KeyError(f"Unknown target key {args.target!r} in {args.ref_json}")
         ag_str = refs[args.target]
-    print(f"Target antigen: {target_key} (chains={[len(c) for c in ag_str.split('|')]})")
+    target_seq_sha256 = compute_target_seq_sha256(ag_str)
+    print(f"Target antigen: {target_key} (chains={[len(c) for c in ag_str.split('|')]}, sha256={target_seq_sha256[:12]})")
 
     groups = cluster_clonotypes_greedy(df["vh_c"].tolist(), thr=args.clonotype_thr)
     n_pos_grp = len(set(groups[y == 1]))
@@ -568,6 +576,7 @@ def main(argv: list[str] | None = None):
                 "feature_spec": FEATURE_SPEC_V3,
                 "d_ab": int(X.shape[1]),
                 "target": target_key,
+                "target_seq_sha256": target_seq_sha256,
                 "k0": 20.0,
                 "C": 0.005,
                 "tau": 0.25,
@@ -592,6 +601,7 @@ def main(argv: list[str] | None = None):
                 "feature_spec": FEATURE_SPEC_V3,
                 "d_ab": int(X.shape[1]),
                 "target": target_key,
+                "target_seq_sha256": target_seq_sha256,
                 "C": C,
                 "cv_auroc": report[best_nm]["auroc"],
                 "n_pos": n_pos,
@@ -632,6 +642,7 @@ def main(argv: list[str] | None = None):
                         ck["feature_spec"] = FEATURE_SPEC_V3
                         ck["hidden"] = ck.get("hidden", 320)
                         ck["target"] = target_key
+                        ck["target_seq_sha256"] = target_seq_sha256
                         ck["mode"] = f"l2sp_head_ft_{target_key}"
                         ck["trainable_params"] = list(HEAD_PARAM_NAMES)
                         ck["forgetting_guard"] = forgetting_guard
@@ -643,6 +654,7 @@ def main(argv: list[str] | None = None):
 
     summary = {
         "target": target_key,
+        "target_seq_sha256": target_seq_sha256,
         "n_pos": n_pos,
         "n_neg": n_neg,
         "k_folds": k,

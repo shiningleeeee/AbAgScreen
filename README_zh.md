@@ -15,8 +15,8 @@
 ## 流程概览
 
 1. **Stage 1（序列初筛，可通过 `--skip_stage1` 跳过）**：使用 `Exscientia/IgBert`（配对重轻链输入）与 `facebook/esm2_t33_650M_UR50D` 提取表征，结合 `MultiSAAI-MC v3` 和 `CDR-DualEncoder v3` 集成打分。同时评估两个及以上靶点时，自动输出跨靶点相对边际（`rel_margin_<target>`）以提示整体基线偏高的抗体。
-2. **Stage 2a（Boltz-2.2.1 共折叠）**：生成 Boltz-2 输入 YAML 与任务清单 `stage2_manifest.csv`，支持同源多聚体共享实体（`id: [C, D, E]`）、无抗体 apo 模板、GFP（`1EMA`）黏性诱饵以及在 `N-X-S/T` 位点附加共价 `NAG` 糖基。解析脚本仅在经 `.cif` 验证的蛋白链之间计算 `Ab <-> Ag` 跨界面 `ipTM` 与对称 `PAE`；若字段缺失、链映射异常或结构解析失败，则显式标为 `NaN` 并记录 `parse_status` / `parse_error`，不静默回退到全局 `iptm`（全局值单独存于 `global_iptm_best`）。
-3. **Stage 2b（可选 Chai-1 v2 与双模型融合）**：直接将 Boltz-2 生成的 `.csv` MSA 转换为 `.aligned.pqt` 复用，超过 `1,024 aa` 或 OOM 时自动启用逐模块 CPU 卸载；融合采用外连接并校验主键唯一性，显式区分 `BOTH_OK`、`B2_ONLY`、`C1_ONLY`、`BOTH_FAILED`，严格双模型融合列仅在 `BOTH_OK` 样本上计算，单模型回退秩单列于 `fallback_rank_score` / `score_source`。
+2. **Stage 2a（Boltz-2.2.1 共折叠）**：生成 Boltz-2 输入 YAML、目标任务清单 `stage2_manifest.csv`（含双引擎共用的 `sequence_digest`、模板内容 SHA-256、MSA 与采样配置摘要 `boltz_config_digest`）以及启用 `--emit_decoy_gfp` 时的独立对照清单 `stage2_decoys_manifest.csv`。支持同源多聚体共享实体（`id: [C, D, E]`）、无抗体 apo 模板、离线 `--local_msa_dir` / `--single_sequence_msa`（`msa: empty`）、GFP（`1EMA`）黏性诱饵以及在 `N-X-S/T` 位点附加共价 `NAG` 糖基。解析端以清单为主表 1-to-1 追踪每个预期任务（`OK`、`PARTIAL`、`FAILED`、`MISSING`、`STALE_MISMATCH`），仅在经 `.cif` 验证的蛋白链之间计算跨界面 `ipTM` 与对称 `PAE`（独立标注 `pae_status`：`OK`、`MISSING`、`TRUNCATED`、`CORRUPT`），不静默回退到全局 `iptm`（单独存于 `global_iptm_best`）。原有 `ab_ag_iptm_*` 列严格覆盖**全部抗原蛋白链**并报告最高分来源链对（`best_pair_chains`）；传入 `--score_ag_chains`（如 `C,D`）时另列指定目标链净界面指标（`target_ag_iptm_*`、`target_min_sym_pae_best`、`target_best_pair_chains`）。
+3. **Stage 2b（可选 Chai-1 v2 与双模型融合）**：将 Boltz-2 生成的 `.csv` MSA 转换为按任务与内容哈希隔离的 `.aligned.pqt` 目录（配对键基于序列内容确定性生成，与任务顺序无关，源文件或 `max_unpaired` 变更自动失效缓存与续跑摘要），超过 `1,024 aa` 或 OOM 时自动启用逐模块 CPU 卸载，支持与 Boltz-2 一致的全抗原链及可选 `--score_ag_chains` 指标定义；融合采用外连接并校验主键唯一性与 `sequence_digest` 来源归属，显式区分 `BOTH_OK`、`B2_ONLY`、`C1_ONLY`、`BOTH_FAILED` 并保留上游 `parse_status` / `pae_status`，严格双模型融合列仅在 `BOTH_OK` 样本上计算，单模型回退秩单列于 `fallback_rank_score` / `score_source`。
 
 ---
 
@@ -32,7 +32,7 @@ cd AbAgScreen
 curl -fSL https://github.com/shiningleeeee/AbAgScreen/releases/download/v0.1.0/abagscreen-checkpoints-v3.tar.gz -o abagscreen-checkpoints-v3.tar.gz
 # 或: gh release download v0.1.0 -p abagscreen-checkpoints-v3.tar.gz
 tar -xzf abagscreen-checkpoints-v3.tar.gz && rm abagscreen-checkpoints-v3.tar.gz
-cd checkpoints && sha256sum -c SHA256SUMS.txt && cd ..
+(cd checkpoints && sha256sum -c SHA256SUMS.txt)
 ```
 
 ### 2. 配置隔离环境
@@ -46,7 +46,7 @@ WITH_CHAI1=1 bash scripts/setup_envs.sh # 额外创建 Chai-1 v2 独立虚拟环
 
 上游公开权重（`facebook/esm2_t33_650M_UR50D`、`Exscientia/IgBert`、`Boltz-2` 及可选 `Chai-1 v2`）会在首次推理时自动下载。内置参考抗原 JSON 与 4 个 apo 模板已随包打包至 `abagscreen.resources`，离开仓库根目录也能直接调用 `abagscreen-predict` / `abagscreen-finetune`（Stage-1 `.pt` 权重仍通过 `--checkpoint_dir` 指定）。容器部署可使用 [Dockerfile](Dockerfile)（已配 `.dockerignore` 排除运行输出、权重与本地数据）。
 
-> **权重校验与反序列化安全提示**：下载权重后请先执行 `sha256sum -c checkpoints/SHA256SUMS.txt` 或 `python scripts/check_release.py` 校验完整性；自定义 `.pt`（`torch.load(..., weights_only=False)`）与 `.pkl`（`pickle.load`）仅应加载可信且已校验来源的文件。
+> **权重校验与反序列化安全提示**：下载权重后请先执行 `(cd checkpoints && sha256sum -c SHA256SUMS.txt)` 或 `python scripts/check_release.py` 校验完整性；自定义 `.pt`（`torch.load(..., weights_only=False)`）与 `.pkl`（`pickle.load`）仅应加载可信且已校验来源的文件。
 
 ---
 
@@ -58,20 +58,35 @@ WITH_CHAI1=1 bash scripts/setup_envs.sh # 额外创建 Chai-1 v2 独立虚拟环
 python src/predict_v3.py --list_targets
 ```
 
-准备包含 `name,vh,vl` 三列的 CSV（示例见 [examples/sample_antibodies.csv](examples/sample_antibodies.csv)），运行完整流程：
+准备包含 `name,vh,vl` 三列的 CSV（示例见 [examples/sample_antibodies.csv](examples/sample_antibodies.csv)），导出基础安装生成的环境路径：
 
 ```bash
 export STAGE1_PY=/path/to/envs/abagscreen_s1/bin/python
 export BOLTZ_BIN=/path/to/envs/abagscreen_boltz/bin/boltz
-export CHAI1_PY=/path/to/.venv_chai1/bin/python   # 仅在使用 --with_chai1 时需要
+```
+
+**1）基础安装 — 离线运行（零外传序列，无需安装 Chai-1）：**
+
+```bash
+# 离线单序列模式（写入 `msa: empty`），或通过 `--local_msa_dir /path/to/msas` 挂载本地预计算 MSA
+bash scripts/run_pipeline.sh \
+  --input examples/sample_antibodies.csv \
+  --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350 CHIKV_E2_AB_trimer" \
+  --out_dir runs/demo_offline --top_k 10 --gfp_decoy --single_sequence_msa
+```
+
+**2）可选远程 ColabFold MSA + 可选 Chai-1 v2 交叉复核（需先用 `WITH_CHAI1=1 bash scripts/setup_envs.sh` 安装）：**
+
+```bash
+export CHAI1_PY=/path/to/.venv_chai1/bin/python
 
 bash scripts/run_pipeline.sh \
   --input examples/sample_antibodies.csv \
   --targets "EBV_gB EBV_gH_gL_gp42 EBV_gp350 CHIKV_E2_AB_trimer" \
-  --out_dir runs/demo --top_k 10 --gfp_decoy --with_chai1 --use_msa_server
+  --out_dir runs/demo_dual --top_k 10 --gfp_decoy --with_chai1 --use_msa_server
 ```
 
-**外部 MSA 服务提示**：`scripts/run_pipeline.sh` **默认关闭远程 MSA**，防止未公开序列在未经确认时外发。需要调用 Boltz-2.2.1 默认远程 ColabFold MSA 服务（`https://api.colabfold.com`）时，请显式附加 `--use_msa_server`；离线或本地 MSA 场景直接省略该参数即可。`--custom_ag` 原文序列在包装脚本日志中会自动脱敏。附加 `--dry_run` 可仅打印待执行命令；已知结合抗体做表位定位时可附加 `--skip_stage1`。分步调用、自定义抗原及实验性少样本微调见 [examples/expected_workflow.md](examples/expected_workflow.md)。
+**MSA 与来源校验说明**：`scripts/run_pipeline.sh` **默认关闭远程 MSA**，并在耗时计算前先检查 MSA 配置：离线运行需显式指定 `--local_msa_dir DIR`（按链匹配本地 `.csv`/`.a3m`）和/或 `--single_sequence_msa`（`msa: empty`）；联网调用 ColabFold MSA（`https://api.colabfold.com`）需显式附加 `--use_msa_server`。启动 Boltz-2 前会自动核对 `boltz_out/` 与本轮 `stage2_manifest.csv`，相同配置完整结果可直接续跑，配置或输入变更的旧目录自动隔离。`--custom_ag` 原文序列在包装脚本日志中会自动脱敏。附加 `--dry_run` 可仅打印待执行命令；已知结合抗体做表位定位时可附加 `--skip_stage1`。分步调用、`--score_ag_chains`、自定义抗原及少样本适配见 [examples/expected_workflow.md](examples/expected_workflow.md)。
 
 ---
 
@@ -79,11 +94,11 @@ bash scripts/run_pipeline.sh \
 
 | 场景 | 推荐参数 | 主要参考指标 |
 |---|---|---|
-| 折叠结构域常规结合筛选 | 默认纯蛋白 Boltz-2（`3` recycles、`75` steps、`4` samples）+ `--emit_decoy_gfp` | `ab_ag_iptm_best`、`ab_ag_iptm_mean`、`b2_rank_mean_pae`、`n_ge_060`、`min_sym_pae_best` |
-| 异源多亚基病毒糖蛋白（`CHIKV E3-E2-E1`、`EBV gH/gL/gp42`） | 优先带完整生理伴侣复合物共折叠（避免裸亚基构象塌陷），仅对抗体↔目标链计分 | `ab_ag_iptm_mean`、`b2_rank_mean_pae`、`dual_raw_mean_50_50` |
+| 折叠结构域常规结合筛选 | 默认纯蛋白 Boltz-2（`3` recycles、`75` steps、`4` samples）+ `--emit_decoy_gfp`（离线传 `--local_msa_dir` / `--single_sequence_msa`） | `ab_ag_iptm_best`、`ab_ag_iptm_mean`、`best_pair_chains`、`b2_rank_mean_pae`、`n_ge_060`、`min_sym_pae_best` |
+| 多链 / 伴侣复合物（如 `CHIKV E3-E2-E1`、`EBV gH/gL/gp42`） | 优先带完整生理复合物共折叠；传入 `--score_ag_chains`（如 `C,D`）另列目标链净界面分 | 全复合物 `ab_ag_iptm_*` + `best_pair_chains`；目标链 `target_ag_iptm_*`、`target_min_sym_pae_best`、`c1_target_iptm_*` |
 | 中等规模免疫文库（100–500 株 BCR） | `--dedup_clonotypes`（`--clonotype_h3_id 0.85`）（测序有轻链 FR4 移码时可选加 `--repair_fr4`）聚类去重后跑 Stage 2 | `*_clonotypes.csv`、`clonotype_cluster_id`、`clonotype_size` |
-| 同靶点少样本适配（`n_pos ≥ 5`） | `src/finetune_fewshot.py --save_best --strategy adaptive_dual_proto` → `--custom_probe_pkl` | `adaptive_dual_proto`（`.pkl`）、`cv_oof_predictions.csv` |
-| 已知结合抗体的条件表位定位 | `--skip_stage1`（按需加 `--with_chai1` / `--add_nglycans`） | 3D `<5 Å` 接触表位、`pose_jaccard`、`cdr_frac_best` |
+| 同靶点少样本适配（`n_pos ≥ 5`） | `src/finetune_fewshot.py --save_best --strategy adaptive_dual_proto` → `--custom_probe_pkl`（校验 `target_seq_sha256`） | `adaptive_dual_proto`（`.pkl`）、`cv_oof_predictions.csv`、`active_rank_col_<target>` |
+| 已知结合抗体的条件表位定位 | `--skip_stage1`（按需加 `--with_chai1` / `--add_nglycans`） | 预测 `.cif` 坐标文件（提取残基级 `<5 Å` 表位）+ CSV 接触汇总（`pose_jaccard`、`cdr_frac_best`、`n_polar_35_mean`、`salt_bridges_best`） |
 | 双模型交叉复核 | 启用 `--with_chai1` | `fusion_status`、`dual_panel_rank_50_50`、`dual_raw_mean_50_50`、`agreement_flag` |
 | 柔性多亚基复合物（如 `EBV_gH_gL_gp42`） | `--dual_template_mode`（包装脚本中可用 `--dual_template`） | 同时查看无模板与 apo 模板构象 |
 | 高糖基化抗原表位定位（如 `EBV_gp350`） | `--add_nglycans` 和/或 `Chai-1 v2` | 3D `<5 Å` 接触表位（二分类排序请仍用纯蛋白模式） |
@@ -103,16 +118,21 @@ bash scripts/run_pipeline.sh \
     - `CDR-DualEncoder v3`（发布 5-seed，`v3_dual_cdr_exp_seed*.pt`）：`TestC3 = 0.5920`、`SAbC3 = 0.6568`、`AbSci` 三子集 `azgp1-a (n=95) = 0.4167`、`chi3l2 (n=187, MMseqs2 无命中) = 0.9308`、`il36ra (n=187, 训练集可见抗原) = 0.8588`（三子集均值 `0.7354`）。
     - **当前默认发布混合（`0.45 / 0.55`：`v3_msmc_fam_full + v3_dual_cdr_exp`，见 `v3_default_hybrid_audit.json`）**：`ValC3 = 0.6148`、**`TestC3 = 0.6075`**、**`SAbC3 = 0.6596`**、`AbSci` 三子集 `0.4769 / 0.8698 / 0.8439`（均值 `0.7302`）。
     - 历史归档混合（`v3_results.json`，使用无 `_exp` 分支 `v3_dual_paired_igb_cdr`）：`ValC3 = 0.6158`、`TestC3 = 0.6035`、`SAbC3 = 0.6568`、`AbSci` 均值 `0.7204`。两套混合在 `TestC3` 上均未优于单模型 `MultiSAAI-MC v3`。
+  - **零样本 Stage 1 固定名额召回核查（`C1_24`，跨病毒错配硬负）**：在历史 24 条记录（`results/tables/stage1_vs_stage2_24panel.csv`，12 正 / 12 跨病毒错配阴性）上按各靶点 `v3_hybrid_prob` 保留前 50% 名额（共 12 个名额），保留了 **7/12 条阳性（召回率 `58.3%`：`EBV_gB` 2/4、`EBV_gHgL` 1/3、`CHIKV_E2E1` 2/3、`EBV_EBNA1` 2/2 [仅 2 正 2 人工负]）**，对应分层随机期望为 `6.0/12`（明细见 `grand52_cluster_bootstrap_audit.json` 的 `stage1_budgeted_recall_c1_24`）。因此中小规模折叠域文库不宜用零样本 Stage 1 做大幅截断，建议直接 `--skip_stage1`（配合 `--dedup_clonotypes`），或在积累 `n_pos ≥ 5` 湿实验数据后使用少样本探针。
   - 在 230 个未见结构上，已测序列模型对同抗原匹配与错配抗体的表位区分差值 `Δ ≈ 0.000`。
-  - **少样本探针与二阶段统一共识（`v0.2.3`）**：`src/finetune_fewshot.py` 新增经跨靶点 Pareto 非退化检验的 `adaptive_dual_proto`（`src/abagscreen/fewshot_probes.py`），在零新增基础模型依赖前提下，用样本量平滑收缩（`w_disc = n_pos / (n_pos + 20)`）在对数几率空间融合“方差下界双视角线性探针（`Full-9216 + CDR-4608`）”与“去均值多表位平滑余弦原型（`SafeLSEProto`）”，兼顾小样本多表位病毒靶点与框架依赖型靶点（传 `--strategy adaptive_dual_proto` 可避免小样本内层 CV 赢家通吃方差）。另增可选 `--repair_fr4` 轻链 J–C 1-bp 移码修复（完整序列零改动）；Stage 2 新增无参辅助列 `b2_rank_mean_pae` 与单抗体双引擎共识分 `dual_raw_mean_50_50`（保留原有默认排序向后兼容）。
+  - **少样本探针与二阶段统一共识（`v0.2.3+`）**：`src/finetune_fewshot.py` 提供 `adaptive_dual_proto`（`src/abagscreen/fewshot_probes.py`），在零新增基础模型依赖前提下，用样本量平滑收缩（`w_disc = n_pos / (n_pos + 20)`）在对数几率空间融合“方差下界双视角线性探针（`Full-9216 + CDR-4608`）”与“去均值多表位平滑余弦原型（`SafeLSEProto`）”。相对 `Full-Std`，12 个多克隆型队列的平均 AUROC 从 **`0.6697` 升至 `0.7121`**（`AUPRC 0.719 -> 0.742`，配对 Wilcoxon `p = 0.0212`；相对 `CLI Auto` `0.6352` 为 `p = 0.0005`），所评估的 13 个队列中最大单队列降幅为 **`0.013`**（公开逐队列与匿名外部汇总见 [results/tables/fewshot_13cohort_summary.csv](results/tables/fewshot_13cohort_summary.csv) 及 [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md#L225-L238)）。导出探针记录 `target_seq_sha256`，防止同名 `custom_ag` 探针误覆写不同目标的排序。另提供可选 `--repair_fr4` 轻链 J–C 1-bp 移码修复（完整序列零改动）；Stage 2 同步提供 `b2_rank_mean_pae`、`dual_raw_mean_50_50`、`best_pair_chains` 与可选 `--score_ag_chains` 目标链指标。
   - **Stage 1 推理增强（`v0.2.2`）**：默认附带 0 算力 CDR 理化特征与多反应性提示列（`polyreactivity_flags`，仅告警不淘汰），以及基于内置跨家族无关背景面板的去偏边际 `bg_rel_margin_*`（单靶点亦可计算，可用 `--no_bg_margin` 关闭）。由于背景扣减在不同靶点上存在取舍（如 `AbBD/1n8z 0.681 -> 0.903`、`AbSci/azgp1-a 0.480 -> 0.560`，但 `AbSci/chi3l2 0.870 -> 0.757`、`SAbC3 0.659 -> 0.629`），默认仍保持按 `hybrid_*` 排序；需要去偏或无序区滑窗扫描时可通过 `--rank_by bg_rel_margin` 或 `--idr_window_scan` 显式启用。
-- **Stage 2（`GRAND_52`：52 组复合物，7 个面板各自正负平衡；26 个唯一 `ab_key` 簇的记录分布为 `7` 个 1正0负、`14` 个 1正1负 [全在 `NEW_28`]、`3` 个 1正2负、`2` 个 1正3负；以下区间与 `p` 值采用按 `ab_key` 整簇 10,000× 配对 Bootstrap）**：
-  - `NEW_28`（独立队列，14 抗体簇）：Boltz-2 `0.7449`、Chai-1 `0.5510`、50/50 面板秩融合 `0.6990` `[0.490, 0.916]`（`Δ = -0.0459, p = 0.740`）。
-  - `GRAND_52`（全部 7 面板，26 抗体簇）：Boltz-2 `0.6509`、Chai-1 `0.5680`、双模型融合 `0.6820` `[0.551, 0.811]`（`Δ = +0.0311, p = 0.695`）。
-  - `GRAND_POST_45`（24 抗体簇）：Boltz-2 `0.6842`、Chai-1 `0.6518`、沿用全表排名的子集融合 `0.7206` `[0.582, 0.861]`（`p = 0.633`；仅在保留 45 行内重排为 `0.7136` `[0.572, 0.858]`, `p = 0.680`）；`NEW_POST_23`（14 抗体簇）融合为 `0.7738` `[0.559, 1.000]`（`p = 0.909`）。各队列彼此重叠，小样本下双模型相对单模型的差值均未达统计显著。
-- **3D `<5 Å` 表位恢复（19 个 PDB 阳性，其中截断后 2024–2026 为 12 个；纯蛋白模式）**：
-  - **Top-1（盲选首位模型）**：`F1 ≥ 0.40` 下 Boltz-2 为 `3/19 (15.8%)`，Chai-1 为 `4/19 (21.1%)`，两者并集 `6/19 (31.6%)`（截断后 `4/12 = 33.3%`）；`F1 ≥ 0.30` 下分别为 `4/19`、`8/19`、并集 `10/19 (52.6%)`（截断后 `6/12 = 50.0%`）。
-  - **Oracle-4（4 采样候选生成上限，`F1 ≥ 0.40`）**：Boltz-2 `6/19 (31.6%)`、Chai-1 `8/19 (42.1%)`、双模型并集 `12/19 (63.2%)`（截断后 `8/12 = 66.7%`）；叠加 apo 模板与三聚体构象后多条件 oracle 覆盖 `15/19 (78.9%)`。Oracle 反映候选构象生成上限，不能等同于盲选 Top-1 准确率。
+- **Stage 2（`GRAND_52`：52 组复合物，7 个面板各自正负平衡；26 个唯一 `ab_key` 簇分布为 `7` 个 1正0负、`14` 个 1正1负 [全在 `NEW_28`]、`3` 个 1正2负、`2` 个 1正3负；区间与 `p` 值采用按 `ab_key` 整簇 10,000× 配对 Bootstrap，排名与 8 位舍入规则由 `predict_v3.panel_rank_blend_50_50` 统一实现）**：
+  - `NEW_28`（独立队列，14 抗体簇）：Boltz-2 原始 `0.7449`（面板秩 `0.7296`）、Chai-1 `0.5510`、50/50 面板秩融合 `0.6990` `[0.490, 0.916]`（相对 B2 原始 `Δ = -0.0459, p = 0.740`）。
+  - `GRAND_52`（全部 7 面板，26 抗体簇）：Boltz-2 原始 `0.6509`、**Boltz-2 单模型面板秩 `0.6598` `[0.524, 0.797]`**、Chai-1 `0.5680`、双模型面板秩融合 **`0.6820` `[0.551, 0.811]`**（相对 B2 原始 `Δ = +0.0311 [-0.140, +0.202], p = 0.695`；**相对同口径 B2 单模型面板秩 `Δ = +0.0222 [-0.099, +0.155], p = 0.756`**；现有证据不足以将双模型设为必选）。
+  - **截断后未见样本（同时报告按行排除与按 `ab_key` 整簇排除两种口径）**：
+    - `GRAND_POST_45`（按行排除早期记录，24 抗体簇）：Boltz-2 `0.6842`、Chai-1 `0.6518`、固定全表秩融合 `0.7206` `[0.582, 0.861]`（子集内重排 `0.7136 [0.572, 0.858], p = 0.680`）；按 `ab_key` 整簇排除早期抗体后为 **`GRAND_POST_40_AB_EXCL`**（40 行、19 正 / 21 负、19 抗体、0 残留早期抗体）：Boltz-2 `0.6692`、Chai-1 `0.6642`、子集重排融合 `0.7105` `[0.571, 0.853]`（固定秩 `0.7243`）。
+    - `NEW_POST_23`（按行排除早期记录，仍保留 5 个早期抗体的阴性行，14 抗体簇）：Boltz-2 `0.7460`、Chai-1 `0.6587`、融合 `0.7738` `[0.559, 1.000]`；按 `ab_key` 整簇排除后为 **`NEW_POST_18_AB_EXCL`**（18 行、9 正 / 9 负、9 抗体、0 残留早期抗体）：Boltz-2 `0.6914`、Chai-1 `0.7284`、子集重排融合 `0.7901` `[0.580, 0.994]`（固定秩 `0.8086`），单模型先后反转反映小样本组成敏感性。
+- **3D `<5 Å` 表位恢复（19 个 PDB 阳性，其中截断后 2024–2026 为 12 个；纯蛋白模式，基于预测 `.cif` 坐标计算）**：
+  - **单模型首选 Top-1（`F1 ≥ 0.40`）**：Boltz-2 `3/19 (15.8%)`（截断后 `2/12`），Chai-1 `4/19 (21.1%)`（截断后 `3/12`）；`F1 ≥ 0.30` 下分别为 `4/19`（`3/12`）与 `8/19`（`5/12`）。
+  - **双模型各给一个首选时任一命中（Top-1 并集，查看 2 个构象）**：`F1 ≥ 0.40` 为 `6/19 (31.6%)`（截断后 `4/12 = 33.3%`）；`F1 ≥ 0.30` 为 `10/19 (52.6%)`（截断后 `6/12 = 50.0%`）。
+  - **事后从 4 采样中选择最佳的上限（Oracle-4，`F1 ≥ 0.40`）**：Boltz-2 `6/19 (31.6%)`、Chai-1 `8/19 (42.1%)`、双模型并集 `12/19 (63.2%)`（截断后 `8/12 = 66.7%`）；叠加 apo 模板与三聚体多条件上限覆盖 `15/19 (78.9%)`。Oracle 仅反映构象生成上限，不等同于盲选 Top-1 准确率。
+  - **输出粒度说明**：常规 Stage-2 CSV（`boltz2_scores.csv`、`chai1_scores.csv`）提供**接触汇总指标**（`cdr_frac_best`、`n_polar_35_mean`、`salt_bridges_best`、`gly_hit_55A_best`、`gly_hit_85A_best`、`pose_jaccard`），不直接输出残基级列表；残基级 `<5 Å` 表位清单需从保存的 `.cif` 坐标文件提取。
 
 ---
 
@@ -135,4 +155,4 @@ pytest -v -rs
 python scripts/check_release.py --allow-missing-checkpoints
 ```
 
-仓库代码采用 [MIT 协议](LICENSE)。使用本流程时请同时遵守上游模型与数据集协议（ESM-2 MIT、IgBert Apache-2.0、Boltz-2 MIT、Chai-1 Apache-2.0 及 SAbDab / AbSci / AbBD / UniProt / RCSB PDB）。本工具用于候选抗体优先级排序与结构假说生成，实际阈值需结合湿实验（ELISA / SPR / BLI）校准。
+仓库代码采用 [MIT 协议](LICENSE)。使用本流程时请同时遵守上游模型与数据集协议（ESM-2 MIT、IgBert MIT、Boltz-2 MIT、Chai-1 Apache-2.0 及 SAbDab / AbSci / AbBD / UniProt / RCSB PDB）。本工具用于候选抗体优先级排序与结构假说生成，实际阈值需结合湿实验（ELISA / SPR / BLI）校准。

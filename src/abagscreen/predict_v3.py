@@ -26,8 +26,11 @@ import argparse
 import hashlib
 from importlib import resources as importlib_resources
 import json
+import math
 import re
+import shutil
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +51,7 @@ except ImportError:
     try:
         from __init__ import __version__ as PACKAGE_VERSION
     except ImportError:
-        PACKAGE_VERSION = "0.2.3"
+        PACKAGE_VERSION = "0.2.4"
     from features import (
         annotate_cdr_approx,
         apply_optional_fr4_repair,
@@ -63,8 +66,24 @@ CHAIN_GAP = 3
 DEFAULT_REF_JSON_REL = "data/processed/reference_viral_antigens.json"
 ID_STR_COLUMNS = (
     "name", "job_id", "panel", "base_panel", "template_mode",
-    "ab_key", "input_name", "input_digest", "clonotype_cluster_id", "clonotype_rep",
+    "ab_key", "input_name", "input_digest", "sequence_digest",
+    "boltz_config_digest", "chai1_config_digest",
+    "gfp_decoy_enabled", "gfp_decoy_job_id", "gfp_decoy_input_digest",
+    "clonotype_cluster_id", "clonotype_rep",
+    "parse_status", "pae_status", "best_pair_chains", "ag_chain_ids",
+    "score_ag_chains", "target_best_pair_chains",
+    "c1_best_pair_chains", "c1_score_ag_chains", "c1_target_best_pair_chains",
 )
+PROVENANCE_FILENAME = "_abagscreen_provenance.json"
+LOWER_IS_BETTER_COLS = {
+    "min_sym_pae_best", "top10_pae_best",
+    "target_min_sym_pae_best", "target_top10_pae_best",
+    "complex_ipde",
+    "c1_min_pae_best", "c1_top10_pae_best", "c1_min_pde_best",
+    "c1_target_min_pae_best", "c1_target_top10_pae_best",
+    "gly_hit_55A_best", "gly_hit_85A_best", "gly_hit_85A_mean", "c1_gly_hit_85A_best",
+    "gfp_decoy_iptm_best", "gfp_decoy_iptm_mean", "gfp_frac_ge_060",
+}
 CANONICAL_BG_KEYS = (
     "CHIKV_E3_E2_E1",
     "EBV_gB",
@@ -201,6 +220,230 @@ def validate_unique_job_names(names: list[str], source: str = "input") -> dict[s
 def _compute_job_digest(payload: dict) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_sequence_digest(vh: str, vl: str, ag_chains: list[str] | str) -> str:
+    """Compute canonical SHA-256 over (VH, VL, Ag chains), shared identically across Boltz-2 and Chai-1."""
+    if isinstance(ag_chains, str):
+        ag_list = [c.strip().upper() for c in ag_chains.split("|") if c.strip()]
+    else:
+        ag_list = [str(c).strip().upper() for c in ag_chains if str(c).strip()]
+    payload = {
+        "vh": str(vh).strip().upper(),
+        "vl": str(vl).strip().upper(),
+        "ag_chains": ag_list,
+    }
+    return _compute_job_digest(payload)
+
+
+def compute_file_sha256(path: Path | str | None) -> str | None:
+    """Compute SHA-256 over file contents (used for template content hashing)."""
+    if path is None:
+        return None
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _parse_score_ag_chains(raw) -> list[str] | None:
+    """Normalize optional --score_ag_chains (e.g. 'C,D' or ['C', 'D']) into ordered uppercase chain IDs."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.upper() == "ALL":
+            return None
+        items = [x.strip().upper() for x in re.split(r"[\s,]+", s) if x.strip()]
+    else:
+        items = [str(x).strip().upper() for x in raw if str(x).strip()]
+    if not items or items == ["ALL"]:
+        return None
+    out: list[str] = []
+    for cid in items:
+        if cid in ("A", "B"):
+            raise ValueError(f"--score_ag_chains must specify antigen chain IDs, not antibody chain {cid!r}.")
+        if cid not in out:
+            out.append(cid)
+    return out or None
+
+
+def _safe_finite_float(val) -> tuple[float | None, str | None]:
+    """Convert JSON/CSV scalar to finite float without crashing on NaN, Inf, bool, or text."""
+    if val is None:
+        return None, "null"
+    if isinstance(val, (bool, np.bool_)):
+        return None, f"bool:{val!r}"
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None, f"non_numeric:{val!r}"
+    if not math.isfinite(fv):
+        return None, f"non_finite:{val!r}"
+    return fv, None
+
+
+def _resolve_sort_col(df: pd.DataFrame, sort_by: str, default_col: str) -> tuple[str, bool]:
+    """Resolve sort column and direction (ascending=True for lower-is-better metrics). Raises on unknown column."""
+    if sort_by == "auto":
+        scol = default_col
+    else:
+        scol = str(sort_by)
+        if scol not in df.columns:
+            raise ValueError(
+                f"Unknown --sort_by column {scol!r}. Available columns: {list(df.columns)}"
+            )
+    return scol, (scol in LOWER_IS_BETTER_COLS)
+
+
+def _norm_str_cell(val) -> str:
+    if val is None:
+        return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except Exception:
+        pass
+    return str(val).strip()
+
+
+def _find_boltz_pred_root(out_dir: Path) -> Path:
+    roots = sorted(Path(out_dir).glob("boltz_results_*/predictions"))
+    return roots[0] if roots else (Path(out_dir) / "predictions")
+
+
+def _load_manifest_and_decoys(manifest_csv: Path, decoys_manifest_csv: Path | None = None) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    mf_path = Path(manifest_csv)
+    mf_df = _read_csv_preserve_ids(mf_path)
+    if not {"job_id", "panel", "ab_key"}.issubset(mf_df.columns):
+        raise ValueError(f"manifest_csv {mf_path} must contain 'job_id', 'panel', and 'ab_key' columns.")
+    _check_unique_keys(mf_df, ["job_id"], "manifest_csv")
+    dec_path = Path(decoys_manifest_csv) if decoys_manifest_csv is not None else (mf_path.parent / "stage2_decoys_manifest.csv")
+    dec_df = None
+    if dec_path.exists() and dec_path.stat().st_size > 0:
+        dec_df = _read_csv_preserve_ids(dec_path)
+        if {"job_id", "ab_key"}.issubset(dec_df.columns) and len(dec_df) > 0:
+            _check_unique_keys(dec_df, ["job_id"], "stage2_decoys_manifest")
+        else:
+            dec_df = None
+    return mf_df, dec_df
+
+
+def _check_job_provenance_dict(prov: dict, mrec: dict, n_conf_files: int | None = None) -> str | None:
+    """Compare a Boltz job provenance dict against a manifest row; return mismatch reason or None."""
+    for field in ("sequence_digest", "boltz_config_digest", "input_digest"):
+        exp = _norm_str_cell(mrec.get(field))
+        got = _norm_str_cell(prov.get(field))
+        if exp and got != exp:
+            return f"provenance_{field}_mismatch(got={got[:12] or 'missing'},exp={exp[:12]})"
+    exp_n_raw = _norm_str_cell(mrec.get("expected_n_samples"))
+    if exp_n_raw:
+        try:
+            exp_n = int(float(exp_n_raw))
+        except ValueError:
+            exp_n = 0
+        if exp_n > 0:
+            if n_conf_files is not None and n_conf_files != exp_n:
+                return f"sample_count_mismatch(got={n_conf_files},exp={exp_n})"
+            prov_n = prov.get("expected_n_samples")
+            if prov_n is not None and int(prov_n) != exp_n:
+                return f"provenance_samples_mismatch(got={prov_n},exp={exp_n})"
+    return None
+
+
+def stamp_boltz_provenance(
+    out_dir: Path,
+    manifest_csv: Path,
+    decoys_manifest_csv: Path | None = None,
+    overwrite: bool = False,
+) -> dict[str, list[str]]:
+    """Write per-job `_abagscreen_provenance.json` sidecars into Boltz-2 prediction dirs matching the current manifest."""
+    pred_root = _find_boltz_pred_root(Path(out_dir))
+    mf_df, dec_df = _load_manifest_and_decoys(Path(manifest_csv), decoys_manifest_csv)
+    expected_rows = mf_df.to_dict("records") + (dec_df.to_dict("records") if dec_df is not None else [])
+    stamped, skipped, missing = [], [], []
+    for mrec in expected_rows:
+        jid = str(mrec["job_id"])
+        jdir = pred_root / jid
+        if not jdir.exists() or not jdir.is_dir():
+            missing.append(jid)
+            continue
+        prov_p = jdir / PROVENANCE_FILENAME
+        if prov_p.exists() and not overwrite:
+            skipped.append(jid)
+            continue
+        confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
+        exp_n_raw = _norm_str_cell(mrec.get("expected_n_samples"))
+        exp_n = int(float(exp_n_raw)) if exp_n_raw else None
+        payload = {
+            "job_id": jid,
+            "panel": _norm_str_cell(mrec.get("panel")),
+            "ab_key": _norm_str_cell(mrec.get("ab_key")),
+            "sequence_digest": _norm_str_cell(mrec.get("sequence_digest")),
+            "boltz_config_digest": _norm_str_cell(mrec.get("boltz_config_digest")),
+            "input_digest": _norm_str_cell(mrec.get("input_digest")),
+            "expected_n_samples": exp_n,
+            "n_confidence_files": len(confs),
+            "abagscreen_version": PACKAGE_VERSION,
+        }
+        prov_p.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        stamped.append(jid)
+    return {"stamped": stamped, "skipped_existing": skipped, "missing": missing}
+
+
+def reconcile_boltz_out_dir(
+    out_dir: Path,
+    manifest_csv: Path,
+    decoys_manifest_csv: Path | None = None,
+) -> dict[str, object]:
+    """Quarantine stale or mismatched Boltz-2 prediction directories BEFORE running `boltz predict`.
+
+    Identical, provenance-verified complete job directories are kept for safe resume; any stale,
+    unverified, disabled-decoy, or config-mismatched directory is moved to `_stale_quarantine/`.
+    """
+    out_root = Path(out_dir)
+    pred_root = _find_boltz_pred_root(out_root)
+    if not pred_root.exists():
+        return {"reused": [], "quarantined": [], "quarantine_dir": None}
+    mf_df, dec_df = _load_manifest_and_decoys(Path(manifest_csv), decoys_manifest_csv)
+    expected_by_jid = {str(r["job_id"]): r for r in mf_df.to_dict("records")}
+    if dec_df is not None:
+        for r in dec_df.to_dict("records"):
+            expected_by_jid[str(r["job_id"])] = r
+
+    reused: list[str] = []
+    quarantined: list[str] = []
+    q_dir: Path | None = None
+    for jdir in sorted(pred_root.iterdir()):
+        if not jdir.is_dir():
+            continue
+        jid = jdir.name
+        mrec = expected_by_jid.get(jid)
+        keep = False
+        if mrec is not None:
+            prov_p = jdir / PROVENANCE_FILENAME
+            confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
+            cifs = sorted(jdir.glob(f"{jid}_model_*.cif"))
+            if prov_p.exists() and len(confs) > 0 and len(cifs) >= len(confs):
+                try:
+                    prov = json.loads(prov_p.read_text(encoding="utf-8"))
+                    if isinstance(prov, dict) and _check_job_provenance_dict(prov, mrec, n_conf_files=len(confs)) is None:
+                        keep = True
+                except Exception:
+                    keep = False
+        if keep:
+            reused.append(jid)
+        else:
+            if q_dir is None:
+                q_dir = out_root / "_stale_quarantine" / f"run_{int(time.time() * 1000)}"
+                q_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(jdir), str(q_dir / jid))
+            quarantined.append(jid)
+    return {
+        "reused": reused,
+        "quarantined": quarantined,
+        "quarantine_dir": str(q_dir) if q_dir is not None else None,
+    }
 
 
 def _extract_ab_key(job_id: str) -> tuple[str, str]:
@@ -380,27 +623,49 @@ POS_SALT_ATOMS = {"LYS": {"NZ"}, "ARG": {"NH1", "NH2", "NE"}}
 NEG_SALT_ATOMS = {"ASP": {"OD1", "OD2"}, "GLU": {"OE1", "OE2"}}
 
 
-def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
+def _inspect_cif_pae(
+    cif_p: Path,
+    pae_p: Path,
+    check_glycans: bool = True,
+    score_ag_chains: list[str] | None = None,
+) -> dict:
     """Extract protein-only CDR fraction, <3.5A N/O polar contacts, <=4.0A salt bridges,
     N-X-S/T glycan-sequon collisions (<=5.5A / <=8.5A of Asn ND2), <5A epitope set,
-    protein antigen chain count, cross-interface protein-only symmetric PAE, and parse_error."""
+    protein antigen chain metadata, CIF sequence digest, and cross-interface protein-only
+    symmetric PAE (all Ag chains + optional target-chain subset) with explicit `pae_status`."""
     import gemmi
 
-    cdr_frac, n_polar, ep_set = np.nan, np.nan, set()
-    salt_bridges, gly55, gly85 = np.nan, np.nan, np.nan
-    n_ag_prot = 0
-    min_pae, top10_pae = np.nan, np.nan
-    parse_error: str | None = None
+    res = {
+        "cdr_frac": np.nan,
+        "n_polar": np.nan,
+        "salt_bridges": np.nan,
+        "gly55": np.nan,
+        "gly85": np.nan,
+        "ep_set": set(),
+        "n_ag_prot": 0,
+        "ag_chain_ids": [],
+        "cif_sequence_digest": "",
+        "ab_lens": (0, 0),
+        "min_pae": np.nan,
+        "top10_pae": np.nan,
+        "target_min_pae": np.nan,
+        "target_top10_pae": np.nan,
+        "pae_status": "MISSING",
+        "parse_error": None,
+    }
     if not cif_p.exists():
-        return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, f"missing_cif:{cif_p.name}"
+        res["parse_error"] = f"missing_cif:{cif_p.name}"
+        return res
     try:
         st = gemmi.read_structure(str(cif_p))
         if len(st) == 0:
-            return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, "cif_empty_model"
+            res["parse_error"] = "cif_empty_model"
+            return res
         m = st[0]
         ab_pts, ab_pol, ab_cdr = [], [], []
         ab_pos, ab_neg = [], []
         ab_chains_found = 0
+        ab_seqs: dict[str, str] = {}
         for cid, ish in (("A", True), ("B", False)):
             ch = m.find_chain(cid)
             if not ch:
@@ -410,6 +675,7 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                 continue
             ab_chains_found += 1
             seq = "".join(AA3.get(r.name.upper(), "X") for r in rs)
+            ab_seqs[cid] = seq
             cm = annotate_cdr_approx(seq, ish)
             for i, r in enumerate(rs):
                 rn = r.name.upper()
@@ -428,12 +694,16 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                         if a.name in NEG_SALT_ATOMS[rn]:
                             ab_neg.append((a.pos.x, a.pos.y, a.pos.z))
         if ab_chains_found < 2:
-            return (
-                cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set,
-                0, min_pae, top10_pae, f"invalid_ab_chains:found={ab_chains_found}",
-            )
+            res["parse_error"] = f"invalid_ab_chains:found={ab_chains_found}"
+            return res
+
         nab = len(ab_pts)
+        res["ab_lens"] = (len(ab_seqs.get("A", "")), len(ab_seqs.get("B", "")))
         nag_res = 0
+        ag_chain_ids: list[str] = []
+        ag_chain_spans: dict[str, tuple[int, int]] = {}
+        ag_seqs: list[str] = []
+        ep_set = set()
         if nab > 0:
             ab_all = np.vstack(ab_pts)
             ab_pol_valid = [p for p in ab_pol if len(p)]
@@ -446,9 +716,11 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                 poly = list(ch.get_polymer())
                 if not poly:
                     continue  # Skip NAG / small-molecule ligand chains
-                n_ag_prot += 1
+                ag_chain_ids.append(ch.name)
+                ag_chain_spans[ch.name] = (nab + nag_res, nab + nag_res + len(poly))
                 nag_res += len(poly)
                 aseq = "".join(AA3.get(r.name.upper(), "X") for r in poly)
+                ag_seqs.append(aseq)
                 seq_idx = {mt.start() for mt in re.finditer(r"N(?=[^P][ST])", aseq)} if check_glycans else set()
                 for i, r in enumerate(poly):
                     rn = r.name.upper()
@@ -479,19 +751,21 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                             for a in r:
                                 if a.name in NEG_SALT_ATOMS[rn]:
                                     ag_neg.append((a.pos.x, a.pos.y, a.pos.z))
-            if n_ag_prot == 0:
-                return (
-                    cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set,
-                    0, min_pae, top10_pae, "missing_ag_protein_chains",
-                )
-            gly55, gly85 = g55, g85
+            if not ag_chain_ids:
+                res["parse_error"] = "missing_ag_protein_chains"
+                return res
+            res["n_ag_prot"] = len(ag_chain_ids)
+            res["ag_chain_ids"] = ag_chain_ids
+            res["cif_sequence_digest"] = compute_sequence_digest(ab_seqs["A"], ab_seqs["B"], ag_seqs)
+            res["ep_set"] = ep_set
+            res["gly55"], res["gly85"] = g55, g85
             sb = 0
             for p1, p2 in ((ab_pos, ag_neg), (ab_neg, ag_pos)):
                 if p1 and p2:
                     a1 = np.asarray(p1, np.float32)
                     a2 = np.asarray(p2, np.float32)
                     sb += int((((a1[:, None, :] - a2[None, :, :]) ** 2).sum(-1) <= 16.0).sum())
-            salt_bridges = sb
+            res["salt_bridges"] = sb
             if ag_near:
                 agn = np.vstack(ag_near)
                 cc, fc = 0, 0
@@ -501,257 +775,632 @@ def _inspect_cif_pae(cif_p: Path, pae_p: Path, check_glycans: bool = True):
                             cc += 1
                         else:
                             fc += 1
-                cdr_frac = cc / max(1, cc + fc)
-                n_polar = (
+                res["cdr_frac"] = cc / max(1, cc + fc)
+                res["n_polar"] = (
                     int((((ab_pol_all[:, None, :] - np.vstack(ag_pol)[None, :, :]) ** 2).sum(-1) <= 12.25).sum())
                     if (ag_pol and len(ab_pol_all)) else 0
                 )
             else:
-                cdr_frac, n_polar = 0.0, 0
-            if pae_p.exists() and nag_res > 0:
+                res["cdr_frac"], res["n_polar"] = 0.0, 0
+
+            if not pae_p.exists():
+                res["pae_status"] = "MISSING"
+            elif nag_res > 0:
                 try:
                     pae = np.load(pae_p)["pae"]
-                    end_ag = min(pae.shape[0], nab + nag_res)
-                    if end_ag > nab:
-                        sub = 0.5 * (pae[:nab, nab:end_ag] + pae[nab:end_ag, :nab].T)
-                        fl = np.sort(sub.ravel())
-                        min_pae = float(fl[0])
-                        top10_pae = float(fl[:min(10, len(fl))].mean())
+                    need_n = nab + nag_res
+                    if pae.ndim != 2 or pae.shape[0] < need_n or pae.shape[1] < need_n:
+                        res["pae_status"] = "TRUNCATED"
+                        res["parse_error"] = f"pae_truncated(shape={tuple(pae.shape)},need>={need_n})"
+                    else:
+                        sub = 0.5 * (pae[:nab, nab:need_n] + pae[nab:need_n, :nab].T)
+                        if not np.isfinite(sub).all():
+                            res["pae_status"] = "NON_FINITE"
+                            res["parse_error"] = "pae_non_finite"
+                        else:
+                            fl = np.sort(sub.ravel())
+                            res["min_pae"] = float(fl[0])
+                            res["top10_pae"] = float(fl[:min(10, len(fl))].mean())
+                            res["pae_status"] = "OK"
+                            if score_ag_chains:
+                                valid_spans = [ag_chain_spans[c] for c in score_ag_chains if c in ag_chain_spans]
+                                if len(valid_spans) == len(score_ag_chains) and valid_spans:
+                                    t_idx = np.concatenate([np.arange(s, e, dtype=np.int64) for s, e in valid_spans])
+                                    sub_t = 0.5 * (pae[:nab, t_idx] + pae[t_idx, :nab].T)
+                                    flt = np.sort(sub_t.ravel())
+                                    res["target_min_pae"] = float(flt[0])
+                                    res["target_top10_pae"] = float(flt[:min(10, len(flt))].mean())
                 except Exception as exc:
-                    parse_error = f"pae_error:{type(exc).__name__}:{exc}"
+                    res["pae_status"] = "ERROR"
+                    res["parse_error"] = f"pae_error:{type(exc).__name__}:{exc}"
     except Exception as exc:
-        parse_error = f"cif_error:{type(exc).__name__}:{exc}"
-        n_ag_prot = 0
-    return cdr_frac, n_polar, salt_bridges, gly55, gly85, ep_set, n_ag_prot, min_pae, top10_pae, parse_error
+        res["parse_error"] = f"cif_error:{type(exc).__name__}:{exc}"
+        res["n_ag_prot"] = 0
+    return res
 
 
-def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
-                        sticky_mean_thr: float = 0.55, sticky_frac_thr: float = 0.50,
-                        nuclear_keywords: tuple[str, ...] = ("EBNA1", "DECOY_GFP"),
-                        manifest_csv: Path | None = None):
+def _empty_boltz_record(
+    jid: str,
+    panel: str,
+    base_panel: str,
+    tpl_mode: str,
+    ab_key: str,
+    parse_status: str,
+    parse_error: str,
+    n_samples: int = 0,
+    global_iptm_best: float = np.nan,
+    pae_status: str = "MISSING",
+    score_ag_chains: list[str] | None = None,
+    mrec: dict | None = None,
+) -> dict:
+    rec = {
+        "job_id": jid,
+        "panel": panel,
+        "base_panel": base_panel,
+        "template_mode": tpl_mode,
+        "ab_key": ab_key,
+        "parse_status": parse_status,
+        "pae_status": pae_status,
+        "parse_error": parse_error,
+        "iptm_agg_mode": "max_over_ab_ag_protein_pairs",
+        "ag_chain_ids": "",
+        "best_pair_chains": "",
+        "score_ag_chains": ",".join(score_ag_chains) if score_ag_chains else "ALL",
+        "best_model": "",
+        "n_samples": n_samples,
+        "n_valid_models": 0,
+        "ag_protein_chains": 0,
+        "expected_cross_pairs": 0,
+        "n_cross_pairs_best": 0,
+        "ab_ag_iptm_best": np.nan,
+        "ab_ag_iptm_top2": np.nan,
+        "ab_ag_iptm_mean": np.nan,
+        "ab_ag_pair_mean": np.nan,
+        "global_iptm_best": global_iptm_best,
+        "n_ge_060": f"0/{n_samples}",
+        "frac_ge_060": np.nan,
+        "min_sym_pae_best": np.nan,
+        "top10_pae_best": np.nan,
+        "complex_ipde": np.nan,
+        "complex_iplddt": np.nan,
+        "vh_vl_iptm": np.nan,
+        "cdr_frac_best": np.nan,
+        "n_polar_35_mean": np.nan,
+        "salt_bridges_best": np.nan,
+        "salt_bridges_mean": np.nan,
+        "gly_hit_55A_best": np.nan,
+        "gly_hit_85A_best": np.nan,
+        "gly_hit_85A_mean": np.nan,
+        "pose_jaccard": np.nan,
+    }
+    if score_ag_chains:
+        rec.update({
+            "target_ag_iptm_best": np.nan,
+            "target_ag_iptm_top2": np.nan,
+            "target_ag_iptm_mean": np.nan,
+            "target_best_pair_chains": "",
+            "target_n_ge_060": f"0/{n_samples}",
+            "target_frac_ge_060": np.nan,
+            "target_min_sym_pae_best": np.nan,
+            "target_top10_pae_best": np.nan,
+        })
+    if mrec:
+        for col in ("input_name", "sequence_digest", "boltz_config_digest", "input_digest"):
+            v = _norm_str_cell(mrec.get(col))
+            if v:
+                rec[col] = v
+    return rec
+
+
+def _parse_single_boltz_job(
+    jdir: Path,
+    jid: str,
+    panel: str,
+    base_panel: str,
+    tpl_mode: str,
+    ab_key: str,
+    nuclear_keywords: tuple[str, ...],
+    score_ag_chains: list[str] | None = None,
+    mrec: dict | None = None,
+    strict_provenance: bool = False,
+) -> tuple[dict, str | None]:
+    """Parse one Boltz-2 prediction directory; returns `(record, stale_mismatch_reason)`."""
+    confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
+    if not confs:
+        return (
+            _empty_boltz_record(
+                jid, panel, base_panel, tpl_mode, ab_key,
+                parse_status="FAILED", parse_error="missing_confidence_json",
+                score_ag_chains=score_ag_chains, mrec=mrec,
+            ),
+            None,
+        )
+
+    # Provenance sidecar verification when manifest is supplied
+    prov_p = jdir / PROVENANCE_FILENAME
+    if mrec is not None:
+        if prov_p.exists():
+            try:
+                prov = json.loads(prov_p.read_text(encoding="utf-8"))
+                if not isinstance(prov, dict):
+                    return (
+                        _empty_boltz_record(
+                            jid, panel, base_panel, tpl_mode, ab_key,
+                            parse_status="STALE_MISMATCH", parse_error="invalid_provenance_json",
+                            n_samples=len(confs), score_ag_chains=score_ag_chains, mrec=mrec,
+                        ),
+                        "invalid_provenance_json",
+                    )
+                mismatch = _check_job_provenance_dict(prov, mrec, n_conf_files=len(confs))
+                if mismatch is not None:
+                    return (
+                        _empty_boltz_record(
+                            jid, panel, base_panel, tpl_mode, ab_key,
+                            parse_status="STALE_MISMATCH", parse_error=mismatch,
+                            n_samples=len(confs), score_ag_chains=score_ag_chains, mrec=mrec,
+                        ),
+                        mismatch,
+                    )
+            except Exception as exc:
+                reason = f"provenance_read_error:{type(exc).__name__}"
+                return (
+                    _empty_boltz_record(
+                        jid, panel, base_panel, tpl_mode, ab_key,
+                        parse_status="STALE_MISMATCH", parse_error=reason,
+                        n_samples=len(confs), score_ag_chains=score_ag_chains, mrec=mrec,
+                    ),
+                    reason,
+                )
+        elif strict_provenance:
+            reason = "unverified_provenance_missing_sidecar"
+            return (
+                _empty_boltz_record(
+                    jid, panel, base_panel, tpl_mode, ab_key,
+                    parse_status="STALE_MISMATCH", parse_error=reason,
+                    n_samples=len(confs), score_ag_chains=score_ag_chains, mrec=mrec,
+                ),
+                reason,
+            )
+
+    exp_seq_digest = _norm_str_cell(mrec.get("sequence_digest")) if mrec else ""
+    is_nuclear = any(kw.upper() in panel.upper() for kw in nuclear_keywords)
+    best_max, best_s = -1.0, None
+    t_best_max, t_best_pair = -1.0, ""
+    s_max, s_pmean, s_global = [], [], []
+    s_t_max, s_t_pae, s_t_t10 = [], [], []
+    s_pae, s_t10, s_cdr, s_pol, s_sb, s_g55, s_g85, s_ep = [], [], [], [], [], [], [], []
+    pae_statuses: list[str] = []
+    model_errors: list[str] = []
+    ag_prot_counts: list[int] = []
+    ag_chain_ids_best: list[str] = []
+
+    for cp in confs:
+        mid_i = cp.stem.split("_model_")[-1]
+        try:
+            c = json.loads(cp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            model_errors.append(f"m{mid_i}:json_error:{type(exc).__name__}")
+            continue
+        if not isinstance(c, dict):
+            model_errors.append(f"m{mid_i}:json_not_object")
+            continue
+        g_val, g_err = _safe_finite_float(c.get("iptm"))
+        if g_val is not None:
+            s_global.append(g_val)
+        elif c.get("iptm") is not None and g_err is not None:
+            model_errors.append(f"m{mid_i}:invalid_global_iptm({g_err})")
+
+        insp = _inspect_cif_pae(
+            jdir / f"{jid}_model_{mid_i}.cif",
+            jdir / f"pae_{jid}_model_{mid_i}.npz",
+            check_glycans=(not is_nuclear),
+            score_ag_chains=score_ag_chains,
+        )
+        if insp["parse_error"]:
+            model_errors.append(f"m{mid_i}:{insp['parse_error']}")
+        pae_statuses.append(insp["pae_status"])
+
+        # Sequence digest check directly against real-length CIF chains (catches stale dirs even without sidecar)
+        if exp_seq_digest and insp["cif_sequence_digest"]:
+            vh_len, vl_len = insp["ab_lens"]
+            if (vh_len >= 10 and vl_len >= 10) or strict_provenance:
+                if insp["cif_sequence_digest"] != exp_seq_digest:
+                    reason = (
+                        f"cif_sequence_digest_mismatch("
+                        f"got={insp['cif_sequence_digest'][:12]},exp={exp_seq_digest[:12]})"
+                    )
+                    return (
+                        _empty_boltz_record(
+                            jid, panel, base_panel, tpl_mode, ab_key,
+                            parse_status="STALE_MISMATCH", parse_error=reason,
+                            n_samples=len(confs), score_ag_chains=score_ag_chains, mrec=mrec,
+                        ),
+                        reason,
+                    )
+
+        pci = c.get("pair_chains_iptm")
+        if not isinstance(pci, dict) or not pci:
+            model_errors.append(f"m{mid_i}:missing_pair_chains_iptm")
+            continue
+        nag_p = insp["n_ag_prot"]
+        ag_cids = insp["ag_chain_ids"]
+        if nag_p <= 0:
+            model_errors.append(f"m{mid_i}:unverified_ag_protein_chains")
+            continue
+        n_tot = len(pci)
+        if 2 + nag_p > n_tot:
+            model_errors.append(f"m{mid_i}:chain_mapping_mismatch(cif_prot={2 + nag_p},pci={n_tot})")
+            continue
+
+        ab_cids = ("A", "B")
+        expected_pairs = 2 * nag_p
+        cross_entries: list[tuple[float, str, str]] = []
+        bad_pair_errs: list[str] = []
+        for abi in (0, 1):
+            row_d = pci.get(str(abi))
+            if not isinstance(row_d, dict):
+                continue
+            for agi in range(2, 2 + nag_p):
+                other_d = pci.get(str(agi))
+                raw_v1 = row_d.get(str(agi))
+                raw_v2 = other_d.get(str(abi)) if isinstance(other_d, dict) else None
+                vs: list[float] = []
+                for side, rv in (("fwd", raw_v1), ("rev", raw_v2)):
+                    if rv is None:
+                        continue
+                    fv, ferr = _safe_finite_float(rv)
+                    if ferr is not None:
+                        bad_pair_errs.append(f"{ab_cids[abi]}-{ag_cids[agi - 2]}:{side}={ferr}")
+                    else:
+                        vs.append(fv)
+                if vs:
+                    cross_entries.append((float(np.mean(vs)), f"{ab_cids[abi]}-{ag_cids[agi - 2]}", ag_cids[agi - 2]))
+        if bad_pair_errs:
+            model_errors.append(f"m{mid_i}:invalid_pair_iptm({','.join(bad_pair_errs[:4])})")
+        if not cross_entries:
+            model_errors.append(f"m{mid_i}:empty_cross_chain_iptm")
+            continue
+        if len(cross_entries) < expected_pairs:
+            model_errors.append(f"m{mid_i}:incomplete_cross_chain_iptm({len(cross_entries)}/{expected_pairs})")
+
+        best_entry = max(cross_entries, key=lambda x: x[0])
+        cm, best_pair = best_entry[0], best_entry[1]
+        ca = float(np.mean([x[0] for x in cross_entries]))
+        ag_prot_counts.append(nag_p)
+        s_max.append(cm)
+        s_pmean.append(ca)
+        s_cdr.append(insp["cdr_frac"])
+        s_pol.append(insp["n_polar"])
+        s_sb.append(insp["salt_bridges"])
+        s_g55.append(insp["gly55"])
+        s_g85.append(insp["gly85"])
+        s_ep.append(insp["ep_set"])
+        if not np.isnan(insp["min_pae"]):
+            s_pae.append(insp["min_pae"])
+        if not np.isnan(insp["top10_pae"]):
+            s_t10.append(insp["top10_pae"])
+
+        if score_ag_chains:
+            missing_t = [ch for ch in score_ag_chains if ch not in ag_cids]
+            if missing_t:
+                model_errors.append(f"m{mid_i}:score_ag_chains_missing({','.join(missing_t)})")
+            else:
+                t_entries = [x for x in cross_entries if x[2] in score_ag_chains]
+                if t_entries:
+                    t_best = max(t_entries, key=lambda x: x[0])
+                    s_t_max.append(t_best[0])
+                    if t_best[0] > t_best_max:
+                        t_best_max = t_best[0]
+                        t_best_pair = t_best[1]
+                else:
+                    model_errors.append(f"m{mid_i}:empty_target_chain_iptm")
+                if not np.isnan(insp["target_min_pae"]):
+                    s_t_pae.append(insp["target_min_pae"])
+                if not np.isnan(insp["target_top10_pae"]):
+                    s_t_t10.append(insp["target_top10_pae"])
+
+        if cm > best_max:
+            best_max = cm
+            hl_val, _ = _safe_finite_float((pci.get("0") or {}).get("1"))
+            hl_f = hl_val if hl_val is not None else np.nan
+            ag_chain_ids_best = list(ag_cids)
+            best_s = (
+                c, mid_i, hl_f, insp["cdr_frac"], insp["salt_bridges"],
+                insp["gly55"], insp["gly85"], len(cross_entries), expected_pairs, best_pair,
+            )
+
+    def _summarize_pae_status(statuses: list[str]) -> str:
+        if not statuses:
+            return "MISSING"
+        if any(s == "TRUNCATED" for s in statuses):
+            return "TRUNCATED"
+        if any(s in ("NON_FINITE", "ERROR") for s in statuses):
+            return "CORRUPT"
+        if all(s == "OK" for s in statuses):
+            return "OK"
+        if all(s == "MISSING" for s in statuses):
+            return "MISSING"
+        return "PARTIAL"
+
+    pae_st = _summarize_pae_status(pae_statuses)
+    n_valid = len(s_max)
+    if n_valid == 0 or best_s is None:
+        return (
+            _empty_boltz_record(
+                jid, panel, base_panel, tpl_mode, ab_key,
+                parse_status="FAILED",
+                parse_error="; ".join(model_errors) if model_errors else "no_valid_models",
+                n_samples=len(confs),
+                global_iptm_best=round(float(max(s_global)), 4) if s_global else np.nan,
+                pae_status=pae_st,
+                score_ag_chains=score_ag_chains,
+                mrec=mrec,
+            ),
+            None,
+        )
+
+    parse_status = "OK" if (n_valid == len(confs) and not model_errors) else "PARTIAL"
+    c, midx, hl, cf_best, sb_best, g55_best, g85_best, n_pairs_best, exp_pairs_best, best_pair_str = best_s
+    s_sorted = sorted(s_max, reverse=True)
+    jacs = []
+    for i in range(len(s_ep)):
+        for j in range(i + 1, len(s_ep)):
+            u = len(s_ep[i] | s_ep[j])
+            jacs.append(len(s_ep[i] & s_ep[j]) / u if u else 0.0)
+    n_ge60 = int(sum(v >= 0.60 for v in s_max))
+    ipde_raw = c.get("complex_ipde", c.get("complex_pde"))
+    ipde_val, _ = _safe_finite_float(ipde_raw)
+    iplddt_val, _ = _safe_finite_float(c.get("complex_iplddt"))
+    rec = {
+        "job_id": jid,
+        "panel": panel,
+        "base_panel": base_panel,
+        "template_mode": tpl_mode,
+        "ab_key": ab_key,
+        "parse_status": parse_status,
+        "pae_status": pae_st,
+        "parse_error": "; ".join(model_errors),
+        "iptm_agg_mode": "max_over_ab_ag_protein_pairs",
+        "ag_chain_ids": ",".join(ag_chain_ids_best),
+        "best_pair_chains": best_pair_str,
+        "score_ag_chains": ",".join(score_ag_chains) if score_ag_chains else "ALL",
+        "best_model": midx,
+        "n_samples": len(confs),
+        "n_valid_models": n_valid,
+        "ag_protein_chains": int(max(ag_prot_counts)) if ag_prot_counts else 0,
+        "expected_cross_pairs": int(exp_pairs_best),
+        "n_cross_pairs_best": int(n_pairs_best),
+        "ab_ag_iptm_best": round(best_max, 4),
+        "ab_ag_iptm_top2": round(float(np.mean(s_sorted[:min(2, len(s_sorted))])), 4),
+        "ab_ag_iptm_mean": round(float(np.mean(s_max)), 4),
+        "ab_ag_pair_mean": round(float(np.mean(s_pmean)), 4),
+        "global_iptm_best": round(float(max(s_global)), 4) if s_global else np.nan,
+        "n_ge_060": f"{n_ge60}/{n_valid}",
+        "frac_ge_060": round(n_ge60 / max(1, n_valid), 3),
+        "min_sym_pae_best": round(float(min(s_pae)), 2) if s_pae else np.nan,
+        "top10_pae_best": round(float(min(s_t10)), 2) if s_t10 else np.nan,
+        "complex_ipde": round(ipde_val, 3) if ipde_val is not None else np.nan,
+        "complex_iplddt": round(iplddt_val, 4) if iplddt_val is not None else np.nan,
+        "vh_vl_iptm": round(hl, 4) if not np.isnan(hl) else np.nan,
+        "cdr_frac_best": round(float(cf_best), 3) if not np.isnan(cf_best) else np.nan,
+        "n_polar_35_mean": round(float(np.nanmean(s_pol)), 1) if any(not np.isnan(v) for v in s_pol) else np.nan,
+        "salt_bridges_best": int(sb_best) if not np.isnan(sb_best) else np.nan,
+        "salt_bridges_mean": round(float(np.nanmean(s_sb)), 2) if any(not np.isnan(v) for v in s_sb) else np.nan,
+        "gly_hit_55A_best": int(g55_best) if not np.isnan(g55_best) else np.nan,
+        "gly_hit_85A_best": int(g85_best) if not np.isnan(g85_best) else np.nan,
+        "gly_hit_85A_mean": round(float(np.nanmean(s_g85)), 2) if any(not np.isnan(v) for v in s_g85) else np.nan,
+        "pose_jaccard": round(float(np.mean(jacs)), 3) if jacs else np.nan,
+    }
+    if score_ag_chains:
+        if s_t_max:
+            t_sorted = sorted(s_t_max, reverse=True)
+            tn60 = int(sum(v >= 0.60 for v in s_t_max))
+            rec.update({
+                "target_ag_iptm_best": round(t_best_max, 4),
+                "target_ag_iptm_top2": round(float(np.mean(t_sorted[:min(2, len(t_sorted))])), 4),
+                "target_ag_iptm_mean": round(float(np.mean(s_t_max)), 4),
+                "target_best_pair_chains": t_best_pair,
+                "target_n_ge_060": f"{tn60}/{len(s_t_max)}",
+                "target_frac_ge_060": round(tn60 / max(1, len(s_t_max)), 3),
+                "target_min_sym_pae_best": round(float(min(s_t_pae)), 2) if s_t_pae else np.nan,
+                "target_top10_pae_best": round(float(min(s_t_t10)), 2) if s_t_t10 else np.nan,
+            })
+        else:
+            rec.update({
+                "target_ag_iptm_best": np.nan,
+                "target_ag_iptm_top2": np.nan,
+                "target_ag_iptm_mean": np.nan,
+                "target_best_pair_chains": "",
+                "target_n_ge_060": f"0/{n_valid}",
+                "target_frac_ge_060": np.nan,
+                "target_min_sym_pae_best": np.nan,
+                "target_top10_pae_best": np.nan,
+            })
+    if mrec:
+        for col in ("input_name", "sequence_digest", "boltz_config_digest", "input_digest"):
+            v = _norm_str_cell(mrec.get(col))
+            if v:
+                rec[col] = v
+    return rec, None
+
+
+def parse_boltz_outputs(
+    out_dir: Path,
+    out_csv: Path,
+    sort_by: str = "auto",
+    sticky_mean_thr: float = 0.55,
+    sticky_frac_thr: float = 0.50,
+    nuclear_keywords: tuple[str, ...] = ("EBNA1", "DECOY_GFP"),
+    manifest_csv: Path | None = None,
+    score_ag_chains: list[str] | str | None = None,
+    strict_provenance: bool = False,
+    fail_on_all_failed: bool = False,
+) -> pd.DataFrame:
     from scipy.stats import rankdata
 
-    roots = list(out_dir.glob("boltz_results_*/predictions"))
-    pred_root = roots[0] if roots else (out_dir / "predictions")
-    if not pred_root.exists():
+    target_chains = _parse_score_ag_chains(score_ag_chains)
+    pred_root = _find_boltz_pred_root(Path(out_dir))
+    if manifest_csv is None and not pred_root.exists():
         raise FileNotFoundError(f"Could not find predictions dir under {out_dir}")
-    mf_by_jid: dict[str, dict] | None = None
-    mf_ab_keys: set[str] | None = None
+
+    present_jdirs: dict[str, Path] = (
+        {p.name: p for p in sorted(pred_root.iterdir()) if p.is_dir()}
+        if pred_root.exists() else {}
+    )
+
+    rows: list[dict] = []
+    decoy_rows: list[dict] = []
+    out_of_manifest_rows: list[dict] = []
+
     if manifest_csv is not None:
-        mf_df = _read_csv_preserve_ids(Path(manifest_csv))
-        if not {"job_id", "panel", "ab_key"}.issubset(mf_df.columns):
-            raise ValueError(f"manifest_csv {manifest_csv} must contain 'job_id', 'panel', and 'ab_key' columns.")
-        _check_unique_keys(mf_df, ["job_id"], "manifest_csv")
-        mf_by_jid = {str(r["job_id"]): r for r in mf_df.to_dict("records")}
-        mf_ab_keys = {str(x) for x in mf_df["ab_key"]}
-    rows = []
-    out_of_manifest_rows = []
-    for jdir in sorted(pred_root.iterdir()):
-        if not jdir.is_dir():
-            continue
-        jid = jdir.name
-        panel, ab_key = _extract_ab_key(jid)
-        base_panel, tpl_mode = _split_template_panel(panel)
-        input_name = ""
-        is_out_of_manifest = False
-        if mf_by_jid is not None:
-            if jid in mf_by_jid:
-                mrec = mf_by_jid[jid]
-                panel = str(mrec["panel"])
-                ab_key = str(mrec["ab_key"])
-                base_panel, tpl_mode = _split_template_panel(panel)
-                input_name = str(mrec.get("input_name", ""))
-            elif panel.upper() == "DECOY_GFP" and mf_ab_keys is not None and ab_key in mf_ab_keys:
-                pass
-            else:
-                is_out_of_manifest = True
-        confs = sorted(jdir.glob(f"confidence_{jid}_model_*.json"))
-        if not confs:
-            rec = {
-                "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
-                "ab_key": ab_key, "parse_status": "FAILED", "parse_error": "missing_confidence_json",
-                "iptm_agg_mode": "max_over_ab_ag_protein_pairs", "best_model": "",
-                "n_samples": 0, "n_valid_models": 0, "ag_protein_chains": 0, "n_cross_pairs_best": 0,
-                "ab_ag_iptm_best": np.nan, "ab_ag_iptm_top2": np.nan, "ab_ag_iptm_mean": np.nan,
-                "ab_ag_pair_mean": np.nan, "global_iptm_best": np.nan,
-                "n_ge_060": "0/0", "frac_ge_060": np.nan,
-                "min_sym_pae_best": np.nan, "top10_pae_best": np.nan,
-                "complex_ipde": np.nan, "complex_iplddt": np.nan, "vh_vl_iptm": np.nan,
-                "cdr_frac_best": np.nan, "n_polar_35_mean": np.nan,
-                "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
-                "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
-                "pose_jaccard": np.nan,
+        mf_df, dec_df = _load_manifest_and_decoys(Path(manifest_csv))
+        mf_rows = mf_df.to_dict("records")
+        mf_jids = {str(r["job_id"]) for r in mf_rows}
+        mf_ab_keys = {str(r["ab_key"]) for r in mf_rows}
+
+        # Determine explicitly enabled GFP decoys for this run
+        dec_mf_by_jid: dict[str, dict] = (
+            {str(r["job_id"]): r for r in dec_df.to_dict("records")}
+            if dec_df is not None else {}
+        )
+        has_decoy_flag_col = "gfp_decoy_enabled" in mf_df.columns
+        if dec_mf_by_jid:
+            enabled_decoy_jids = set(dec_mf_by_jid.keys())
+            decoys_enabled_any = True
+        elif has_decoy_flag_col:
+            enabled_ab = {
+                str(r["ab_key"]) for r in mf_rows
+                if _norm_str_cell(r.get("gfp_decoy_enabled")).lower() in ("true", "1", "yes")
             }
-            if input_name:
-                rec["input_name"] = input_name
-            (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
-            continue
-        is_nuclear = any(kw.upper() in panel.upper() for kw in nuclear_keywords)
-        best_max, best_s = -1.0, None
-        s_max, s_pmean, s_global = [], [], []
-        s_pae, s_t10, s_cdr, s_pol, s_sb, s_g55, s_g85, s_ep = [], [], [], [], [], [], [], []
-        model_errors: list[str] = []
-        ag_prot_counts: list[int] = []
-        for cp in confs:
-            mid_i = cp.stem.split("_model_")[-1]
-            try:
-                c = json.loads(cp.read_text(encoding="utf-8"))
-            except Exception as exc:
-                model_errors.append(f"m{mid_i}:json_error:{type(exc).__name__}")
+            enabled_decoy_jids = {f"DECOY_GFP__decoy_{ak}" for ak in enabled_ab}
+            decoys_enabled_any = len(enabled_decoy_jids) > 0
+        else:
+            # Backward compatibility for legacy manifests without gfp_decoy_enabled column
+            enabled_decoy_jids = {f"DECOY_GFP__decoy_{ak}" for ak in mf_ab_keys}
+            decoys_enabled_any = any(jid in present_jdirs for jid in enabled_decoy_jids)
+
+        # 1) Manifest-driven target accounting (1-to-1 with manifest; missing dirs explicitly tracked)
+        for mrec in mf_rows:
+            jid = str(mrec["job_id"])
+            panel = str(mrec["panel"])
+            ab_key = str(mrec["ab_key"])
+            base_panel, tpl_mode = _split_template_panel(panel)
+            row_chains = target_chains
+            if row_chains is None and "score_ag_chains" in mrec:
+                row_chains = _parse_score_ag_chains(_norm_str_cell(mrec.get("score_ag_chains")))
+            jdir = present_jdirs.get(jid)
+            if jdir is None:
+                rows.append(
+                    _empty_boltz_record(
+                        jid, panel, base_panel, tpl_mode, ab_key,
+                        parse_status="MISSING", parse_error="missing_prediction_dir",
+                        score_ag_chains=row_chains, mrec=mrec,
+                    )
+                )
                 continue
-            g_iptm = c.get("iptm")
-            if g_iptm is not None:
-                try:
-                    s_global.append(float(g_iptm))
-                except (TypeError, ValueError):
-                    pass
-            cf, npol, sb, g55, g85, eps, nag_p, mpae, t10, perr = _inspect_cif_pae(
-                jdir / f"{jid}_model_{mid_i}.cif",
-                jdir / f"pae_{jid}_model_{mid_i}.npz",
-                check_glycans=(not is_nuclear),
+            rec, stale_reason = _parse_single_boltz_job(
+                jdir, jid, panel, base_panel, tpl_mode, ab_key,
+                nuclear_keywords=nuclear_keywords,
+                score_ag_chains=row_chains,
+                mrec=mrec,
+                strict_provenance=strict_provenance,
             )
-            if perr:
-                model_errors.append(f"m{mid_i}:{perr}")
-            pci = c.get("pair_chains_iptm")
-            if not isinstance(pci, dict) or not pci:
-                model_errors.append(f"m{mid_i}:missing_pair_chains_iptm")
-                continue
-            if nag_p <= 0:
-                model_errors.append(f"m{mid_i}:unverified_ag_protein_chains")
-                continue
-            n_tot = len(pci)
-            if 2 + nag_p > n_tot:
-                model_errors.append(f"m{mid_i}:chain_mapping_mismatch(cif_prot={2 + nag_p},pci={n_tot})")
-                continue
-            cross = []
-            for abi in (0, 1):
-                row_d = pci.get(str(abi))
-                if not isinstance(row_d, dict):
+            rows.append(rec)
+            if stale_reason is not None:
+                out_of_manifest_rows.append({
+                    "job_id": jid, "panel": panel, "ab_key": ab_key,
+                    "out_of_manifest_reason": stale_reason,
+                })
+
+        # 2) Authorized GFP decoys (separated from target rows)
+        if decoys_enabled_any:
+            for djid in sorted(enabled_decoy_jids):
+                dpanel, dab_key = _extract_ab_key(djid)
+                dmrec = dec_mf_by_jid.get(djid)
+                djdir = present_jdirs.get(djid)
+                if djdir is None:
+                    if dmrec is not None:
+                        decoy_rows.append(
+                            _empty_boltz_record(
+                                djid, dpanel, dpanel, "default", dab_key,
+                                parse_status="MISSING", parse_error="missing_decoy_dir",
+                                mrec=dmrec,
+                            )
+                        )
                     continue
-                for agi in range(2, 2 + nag_p):
-                    other_d = pci.get(str(agi))
-                    v1 = row_d.get(str(agi))
-                    v2 = other_d.get(str(abi)) if isinstance(other_d, dict) else None
-                    vs = [float(x) for x in (v1, v2) if x is not None]
-                    if vs:
-                        cross.append(float(np.mean(vs)))
-            if not cross:
-                model_errors.append(f"m{mid_i}:empty_cross_chain_iptm")
+                drec, dstale = _parse_single_boltz_job(
+                    djdir, djid, dpanel, dpanel, "default", dab_key,
+                    nuclear_keywords=nuclear_keywords,
+                    score_ag_chains=None,
+                    mrec=dmrec,
+                    strict_provenance=strict_provenance if dmrec is not None else False,
+                )
+                if dstale is not None:
+                    out_of_manifest_rows.append({
+                        "job_id": djid, "panel": dpanel, "ab_key": dab_key,
+                        "out_of_manifest_reason": f"decoy_{dstale}",
+                    })
+                    decoy_rows.append(drec)
+                else:
+                    decoy_rows.append(drec)
+
+        # 3) Quarantine any leftover/out-of-manifest directories (including disabled GFP decoys)
+        for jid, jdir in present_jdirs.items():
+            if jid in mf_jids or jid in enabled_decoy_jids:
                 continue
-            cm = max(cross)
-            ca = float(np.mean(cross))
-            ag_prot_counts.append(nag_p)
-            s_max.append(cm)
-            s_pmean.append(ca)
-            s_cdr.append(cf)
-            s_pol.append(npol)
-            s_sb.append(sb)
-            s_g55.append(g55)
-            s_g85.append(g85)
-            s_ep.append(eps)
-            if not np.isnan(mpae):
-                s_pae.append(mpae)
-            if not np.isnan(t10):
-                s_t10.append(t10)
-            if cm > best_max:
-                best_max = cm
-                hl_val = (pci.get("0") or {}).get("1")
-                hl_f = float(hl_val) if hl_val is not None else np.nan
-                best_s = (c, mid_i, hl_f, cf, sb, g55, g85, len(cross))
+            panel, ab_key = _extract_ab_key(jid)
+            base_panel, tpl_mode = _split_template_panel(panel)
+            rec, _ = _parse_single_boltz_job(
+                jdir, jid, panel, base_panel, tpl_mode, ab_key,
+                nuclear_keywords=nuclear_keywords, score_ag_chains=None,
+            )
+            rec["out_of_manifest_reason"] = (
+                "disabled_decoy_leftover" if panel.upper() == "DECOY_GFP" else "not_in_manifest"
+            )
+            out_of_manifest_rows.append(rec)
+    else:
+        # Directory-scan mode (no manifest supplied)
+        for jid, jdir in present_jdirs.items():
+            panel, ab_key = _extract_ab_key(jid)
+            base_panel, tpl_mode = _split_template_panel(panel)
+            is_decoy = panel.upper() == "DECOY_GFP"
+            rec, _ = _parse_single_boltz_job(
+                jdir, jid, panel, base_panel, tpl_mode, ab_key,
+                nuclear_keywords=nuclear_keywords,
+                score_ag_chains=None if is_decoy else target_chains,
+            )
+            if is_decoy:
+                decoy_rows.append(rec)
+            else:
+                rows.append(rec)
 
-        n_valid = len(s_max)
-        if n_valid == 0:
-            parse_status = "FAILED"
-            rec = {
-                "job_id": jid, "panel": panel, "base_panel": base_panel, "template_mode": tpl_mode,
-                "ab_key": ab_key, "parse_status": parse_status,
-                "parse_error": "; ".join(model_errors) if model_errors else "no_valid_models",
-                "iptm_agg_mode": "max_over_ab_ag_protein_pairs", "best_model": "",
-                "n_samples": len(confs), "n_valid_models": 0, "ag_protein_chains": 0, "n_cross_pairs_best": 0,
-                "ab_ag_iptm_best": np.nan, "ab_ag_iptm_top2": np.nan, "ab_ag_iptm_mean": np.nan,
-                "ab_ag_pair_mean": np.nan,
-                "global_iptm_best": round(float(max(s_global)), 4) if s_global else np.nan,
-                "n_ge_060": f"0/{len(confs)}", "frac_ge_060": np.nan,
-                "min_sym_pae_best": np.nan, "top10_pae_best": np.nan,
-                "complex_ipde": np.nan, "complex_iplddt": np.nan, "vh_vl_iptm": np.nan,
-                "cdr_frac_best": np.nan, "n_polar_35_mean": np.nan,
-                "salt_bridges_best": np.nan, "salt_bridges_mean": np.nan,
-                "gly_hit_55A_best": np.nan, "gly_hit_85A_best": np.nan, "gly_hit_85A_mean": np.nan,
-                "pose_jaccard": np.nan,
-            }
-            if input_name:
-                rec["input_name"] = input_name
-            (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
-            continue
-
-        parse_status = "OK" if (n_valid == len(confs) and not model_errors) else "PARTIAL"
-        c, midx, hl, cf_best, sb_best, g55_best, g85_best, n_pairs_best = best_s
-        s_sorted = sorted(s_max, reverse=True)
-        jacs = []
-        for i in range(len(s_ep)):
-            for j in range(i + 1, len(s_ep)):
-                u = len(s_ep[i] | s_ep[j])
-                jacs.append(len(s_ep[i] & s_ep[j]) / u if u else 0.0)
-        n_ge60 = int(sum(v >= 0.60 for v in s_max))
-        rec = {
-            "job_id": jid,
-            "panel": panel,
-            "base_panel": base_panel,
-            "template_mode": tpl_mode,
-            "ab_key": ab_key,
-            "parse_status": parse_status,
-            "parse_error": "; ".join(model_errors),
-            "iptm_agg_mode": "max_over_ab_ag_protein_pairs",
-            "best_model": midx,
-            "n_samples": len(confs),
-            "n_valid_models": n_valid,
-            "ag_protein_chains": int(max(ag_prot_counts)) if ag_prot_counts else 0,
-            "n_cross_pairs_best": int(n_pairs_best),
-            "ab_ag_iptm_best": round(best_max, 4),
-            "ab_ag_iptm_top2": round(float(np.mean(s_sorted[:min(2, len(s_sorted))])), 4),
-            "ab_ag_iptm_mean": round(float(np.mean(s_max)), 4),
-            "ab_ag_pair_mean": round(float(np.mean(s_pmean)), 4),
-            "global_iptm_best": round(float(max(s_global)), 4) if s_global else np.nan,
-            "n_ge_060": f"{n_ge60}/{n_valid}",
-            "frac_ge_060": round(n_ge60 / max(1, n_valid), 3),
-            "min_sym_pae_best": round(float(min(s_pae)), 2) if s_pae else np.nan,
-            "top10_pae_best": round(float(min(s_t10)), 2) if s_t10 else np.nan,
-            "complex_ipde": round(float(c.get("complex_ipde", c.get("complex_pde", np.nan))), 3) if (c.get("complex_ipde") is not None or c.get("complex_pde") is not None) else np.nan,
-            "complex_iplddt": round(float(c.get("complex_iplddt", np.nan)), 4) if c.get("complex_iplddt") is not None else np.nan,
-            "vh_vl_iptm": round(hl, 4) if not np.isnan(hl) else np.nan,
-            "cdr_frac_best": round(float(cf_best), 3) if not np.isnan(cf_best) else np.nan,
-            "n_polar_35_mean": round(float(np.nanmean(s_pol)), 1) if any(not np.isnan(v) for v in s_pol) else np.nan,
-            "salt_bridges_best": int(sb_best) if not np.isnan(sb_best) else np.nan,
-            "salt_bridges_mean": round(float(np.nanmean(s_sb)), 2) if any(not np.isnan(v) for v in s_sb) else np.nan,
-            "gly_hit_55A_best": int(g55_best) if not np.isnan(g55_best) else np.nan,
-            "gly_hit_85A_best": int(g85_best) if not np.isnan(g85_best) else np.nan,
-            "gly_hit_85A_mean": round(float(np.nanmean(s_g85)), 2) if any(not np.isnan(v) for v in s_g85) else np.nan,
-            "pose_jaccard": round(float(np.mean(jacs)), 3) if jacs else np.nan,
-        }
-        if input_name:
-            rec["input_name"] = input_name
-        (out_of_manifest_rows if is_out_of_manifest else rows).append(rec)
     if out_of_manifest_rows:
         unlisted_csv = out_csv.with_name(out_csv.stem + "_out_of_manifest.csv")
         out_csv.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(out_of_manifest_rows).to_csv(unlisted_csv, index=False)
-        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest Boltz-2 job(s) -> {unlisted_csv}")
+        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest/stale Boltz-2 job(s) -> {unlisted_csv}")
+
     df = pd.DataFrame(rows)
     if len(df) == 0:
-        raise RuntimeError(f"No job directories found under {pred_root}")
-    n_failed = int((df["parse_status"] == "FAILED").sum())
-    n_partial = int((df["parse_status"] == "PARTIAL").sum())
-    if n_failed or n_partial:
-        print(f"[WARN] Boltz-2 parse issues: {n_failed} FAILED, {n_partial} PARTIAL out of {len(df)} jobs (see parse_status/parse_error).")
+        raise RuntimeError(f"No target jobs found under {pred_root}")
 
-    decoy_mask = df["panel"].str.upper() == "DECOY_GFP"
-    has_decoy = bool(decoy_mask.any())
+    n_failed = int((df["parse_status"] == "FAILED").sum())
+    n_missing = int((df["parse_status"] == "MISSING").sum())
+    n_stale = int((df["parse_status"] == "STALE_MISMATCH").sum())
+    n_partial = int((df["parse_status"] == "PARTIAL").sum())
+    if n_failed or n_missing or n_stale or n_partial:
+        print(
+            f"[WARN] Boltz-2 parse issues: {n_failed} FAILED, {n_missing} MISSING, "
+            f"{n_stale} STALE_MISMATCH, {n_partial} PARTIAL out of {len(df)} target job(s)."
+        )
+
+    has_decoy = len(decoy_rows) > 0
     if has_decoy:
-        dec = df[decoy_mask].drop_duplicates("ab_key").set_index("ab_key")
-        gb_best = dec["ab_ag_iptm_best"].to_dict()
-        gb_mean = dec["ab_ag_iptm_mean"].to_dict()
-        gb_f60 = dec["frac_ge_060"].to_dict()
-        df = df[~decoy_mask].copy()
+        dec = pd.DataFrame(decoy_rows).drop_duplicates("ab_key").set_index("ab_key")
+        valid_dec = dec[dec["parse_status"].isin(["OK", "PARTIAL"])]
+        gb_best = valid_dec["ab_ag_iptm_best"].to_dict()
+        gb_mean = valid_dec["ab_ag_iptm_mean"].to_dict()
+        gb_f60 = valid_dec["frac_ge_060"].to_dict()
         df["gfp_decoy_iptm_best"] = df["ab_key"].map(gb_best)
         df["gfp_decoy_iptm_mean"] = df["ab_key"].map(gb_mean)
         df["gfp_frac_ge_060"] = df["ab_key"].map(gb_f60)
@@ -771,13 +1420,13 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
         df["sticky_ab_flag"] = df.apply(_flag, axis=1)
         decoy_csv = out_csv.with_name(out_csv.stem + "_gfp_decoys.csv")
         out_csv.parent.mkdir(parents=True, exist_ok=True)
-        dec.reset_index().sort_values("ab_ag_iptm_mean", ascending=False).to_csv(decoy_csv, index=False)
-        print(f"Detected {len(dec)} GFP decoy baselines -> saved to {decoy_csv}")
+        dec.reset_index().sort_values("ab_ag_iptm_mean", ascending=False, na_position="last").to_csv(decoy_csv, index=False)
+        print(f"Detected {len(dec)} GFP decoy baseline(s) ({len(valid_dec)} valid) -> saved to {decoy_csv}")
 
     # Auxiliary within-panel diagnostic rank blends (ab_ag_iptm_best stays default sort)
     df["phys_rank_eq3"] = np.nan
     df["b2_rank_mean_pae"] = np.nan
-    for pnl, idx in df.groupby("panel").groups.items():
+    for _, idx in df.groupby("panel").groups.items():
         valid_idx = [
             i for i in idx
             if pd.notna(df.loc[i, "ab_ag_iptm_best"]) and pd.notna(df.loc[i, "salt_bridges_best"])
@@ -797,18 +1446,28 @@ def parse_boltz_outputs(out_dir: Path, out_csv: Path, sort_by: str = "auto",
             r_pae = np.round((rankdata(-df.loc[valid_mp, "min_sym_pae_best"]) - 0.5) / len(valid_mp), 10)
             df.loc[valid_mp, "b2_rank_mean_pae"] = np.round(0.5 * (r_mean + r_pae), 6)
 
-    scol = "ab_ag_iptm_best" if sort_by == "auto" else sort_by
-    if scol not in df.columns:
-        scol = "ab_ag_iptm_best"
-    df = df.sort_values(scol, ascending=False, na_position="last").reset_index(drop=True)
+    scol, asc = _resolve_sort_col(df, sort_by, default_col="ab_ag_iptm_best")
+    df = df.sort_values(scol, ascending=asc, na_position="last").reset_index(drop=True)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_csv, index=False)
-    print(f"Parsed {len(df)} Boltz-2 target complexes -> {out_csv} (sorted by {scol})")
-    show = ["job_id", "parse_status", "ab_ag_iptm_best", "ab_ag_iptm_top2", "ab_ag_iptm_mean", "n_ge_060",
-            "min_sym_pae_best", "cdr_frac_best", "salt_bridges_best", "gly_hit_85A_best", "phys_rank_eq3"]
+    print(f"Parsed {len(df)} Boltz-2 target complexes -> {out_csv} (sorted by {scol} {'asc' if asc else 'desc'})")
+    show = [
+        c for c in [
+            "job_id", "parse_status", "pae_status", "best_pair_chains",
+            "ab_ag_iptm_best", "ab_ag_iptm_top2", "ab_ag_iptm_mean", "n_ge_060",
+            "min_sym_pae_best", "target_ag_iptm_best", "cdr_frac_best", "salt_bridges_best", "gly_hit_85A_best",
+        ] if c in df.columns
+    ]
     if has_decoy:
         show += ["gfp_decoy_iptm_mean", "sticky_ab_flag"]
     print(df[show].head(25).to_string(index=False))
+
+    n_usable = int(df["parse_status"].isin(["OK", "PARTIAL"]).sum())
+    if fail_on_all_failed and n_usable == 0:
+        raise RuntimeError(
+            f"All {len(df)} expected Boltz-2 target job(s) failed, are missing, or failed provenance verification "
+            f"(full diagnostics written to {out_csv})."
+        )
     return df
 
 def embed_esm2(seqs, device="cuda"):
@@ -862,28 +1521,107 @@ def _glycan_chain_id(idx: int, start_ord: int) -> str:
     return pool[idx]
 
 
+def index_local_msa_dir(msa_dir: Path) -> dict[str, tuple[Path, str]]:
+    """Index local Boltz `.csv` (`key,sequence`) and `.a3m`/`.fasta` MSA files by exact uppercase query sequence.
+
+    Returns `{query_seq: (resolved_path, file_sha256)}`.
+    """
+    root = Path(msa_dir)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"Local MSA directory not found: {root}")
+    out: dict[str, tuple[Path, str]] = {}
+    for fp in sorted(root.rglob("*")):
+        if not fp.is_file():
+            continue
+        suf = fp.suffix.lower()
+        qseq = ""
+        try:
+            if suf == ".csv":
+                with open(fp, encoding="utf-8") as fh:
+                    hdr = fh.readline().strip().lower()
+                    if not hdr.startswith("key,sequence"):
+                        continue
+                    parts = fh.readline().strip().split(",", 1)
+                    if len(parts) == 2:
+                        qseq = re.sub(r"[^A-Za-z]", "", parts[1]).upper()
+            elif suf in (".a3m", ".fasta", ".fa"):
+                buf: list[str] = []
+                in_first = False
+                with open(fp, encoding="utf-8") as fh:
+                    for raw in fh:
+                        ln = raw.strip()
+                        if not ln:
+                            continue
+                        if ln.startswith(">"):
+                            if in_first:
+                                break
+                            in_first = True
+                        elif in_first:
+                            # Strip a3m lowercase insertion chars and gap chars
+                            buf.append("".join(c for c in ln if c.isupper()))
+                qseq = "".join(buf)
+        except Exception:
+            continue
+        if len(qseq) >= 10 and qseq not in out:
+            sha = compute_file_sha256(fp) or ""
+            out[qseq] = (fp.resolve(), sha)
+    return out
+
+
+def _resolve_chain_msa(
+    seq: str,
+    msa_map: dict[str, str] | None,
+    msa_mode: str,
+    allow_empty_fallback: bool,
+) -> str | None:
+    if msa_mode == "server":
+        return None
+    if msa_mode == "empty":
+        return "empty"
+    if msa_mode == "local":
+        hit = (msa_map or {}).get(seq)
+        if hit is not None:
+            return str(hit)
+        if allow_empty_fallback:
+            return "empty"
+        raise FileNotFoundError(
+            f"No local MSA file matched sequence (len={len(seq)}, sha256={hashlib.sha256(seq.encode()).hexdigest()[:12]}). "
+            "Supply matching .csv/.a3m in --local_msa_dir, or add --single_sequence_msa to emit `msa: empty` for unmatched chains."
+        )
+    raise ValueError(f"Unsupported msa_mode={msa_mode!r}; expected 'server', 'local', or 'empty'.")
+
+
 def write_boltz_yaml(path: Path, vh: str, vl: str, ag_str: str,
                      tpl_cif: str | None = None, tpl_chain_ids: list[str] | None = None,
                      tpl_force: bool = False, tpl_threshold: float = 2.5,
-                     add_nglycans: bool = False):
-    """Write Boltz-2 YAML, collapsing identical homooligomer antigen chains into `id: [C, D, E]`."""
-    lines = [
-        "version: 1",
-        "sequences:",
-        "  - protein:",
-        "      id: A",
-        f"      sequence: {vh}",
-        "  - protein:",
-        "      id: B",
-        f"      sequence: {vl}",
-    ]
+                     add_nglycans: bool = False,
+                     msa_map: dict[str, str] | None = None,
+                     msa_mode: str = "server",
+                     allow_empty_fallback: bool = False):
+    """Write Boltz-2 YAML, collapsing identical homooligomer antigen chains into `id: [C, D, E]`.
+
+    `msa_mode`:
+      - `"server"`: omit `msa:` (for `boltz predict --use_msa_server`)
+      - `"local"`: write `msa: <resolved_path>` per chain from `msa_map` (or `"empty"` if `allow_empty_fallback=True`)
+      - `"empty"`: explicitly write `msa: empty` on every protein chain for offline single-sequence mode
+    """
+    lines = ["version: 1", "sequences:"]
+
+    def _append_protein(id_expr: str, seq: str) -> None:
+        msa_val = _resolve_chain_msa(seq, msa_map, msa_mode, allow_empty_fallback)
+        lines.extend(["  - protein:", f"      id: {id_expr}", f"      sequence: {seq}"])
+        if msa_val is not None:
+            lines.append(f"      msa: {msa_val}")
+
+    _append_protein("A", vh)
+    _append_protein("B", vl)
     ag_list = ag_str.split("|")
     ag_ids = [chr(ord("C") + ci) for ci in range(len(ag_list))]
     if len(ag_list) > 1 and len(set(ag_list)) == 1:
-        lines.extend(["  - protein:", f"      id: [{', '.join(ag_ids)}]", f"      sequence: {ag_list[0]}"])
+        _append_protein(f"[{', '.join(ag_ids)}]", ag_list[0])
     else:
         for cid, cs in zip(ag_ids, ag_list):
-            lines.extend(["  - protein:", f"      id: {cid}", f"      sequence: {cs}"])
+            _append_protein(cid, cs)
     bonds = []
     if add_nglycans:
         gly_ids = []
@@ -930,6 +1668,34 @@ def _panel_rank_exact(df: pd.DataFrame, col: str, sign: float = 1.0) -> np.ndarr
         if not np.isnan(vals).any():
             out[pos] = _norm_rank_exact(sign * vals)
     return out
+
+
+def panel_rank_blend_50_50(
+    panels: list[str] | np.ndarray,
+    vals_a: np.ndarray,
+    vals_b: np.ndarray,
+    sign_a: float = 1.0,
+    sign_b: float = 1.0,
+) -> np.ndarray:
+    """Shared exact 50/50 within-panel normalized rank blend (rounded to 8 decimals to preserve exact ties)."""
+    a = np.asarray(vals_a, dtype=np.float64)
+    b = np.asarray(vals_b, dtype=np.float64)
+    n = len(a)
+    if len(panels) != n or len(b) != n:
+        raise ValueError("panels, vals_a, and vals_b must have equal length.")
+    ra = np.full(n, np.nan, dtype=np.float64)
+    rb = np.full(n, np.nan, dtype=np.float64)
+    by_p: dict[str, list[int]] = {}
+    for i, p in enumerate(panels):
+        by_p.setdefault(str(p), []).append(i)
+    for idxs in by_p.values():
+        pos = np.asarray(idxs, dtype=np.int64)
+        va, vb = a[pos], b[pos]
+        if not np.isnan(va).any():
+            ra[pos] = _norm_rank_exact(sign_a * va)
+        if not np.isnan(vb).any():
+            rb[pos] = _norm_rank_exact(sign_b * vb)
+    return np.round(0.5 * (ra + rb), 8)
 
 
 def _packaged_resource_path(*parts: str) -> Path | None:
@@ -1084,6 +1850,55 @@ def load_custom_probe_pkl(probe_path: Path, expected_d_ab: int = 9216) -> dict:
     return bundle
 
 
+def resolve_probe_target_override(
+    probe_bundle: dict,
+    tmap: dict[str, str],
+    force_probe_target: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Verify whether a loaded custom probe may safely override ranking for its target in `tmap`.
+
+    Checks `target_seq_sha256` against the queried target's canonical sequence digest so a probe trained
+    on custom antigen A never silently overrides ranking for a different `custom_ag` antigen B.
+    Legacy probes missing `target_seq_sha256` emit a clear warning and refuse auto-override for
+    `custom_ag` unless `force_probe_target=True`.
+    """
+    p_tgt = str(probe_bundle.get("target", "custom"))
+    p_col = f"probe_{p_tgt}"
+    p_sha = _norm_str_cell(probe_bundle.get("target_seq_sha256"))
+    warnings: list[str] = []
+    if p_tgt not in tmap:
+        warnings.append(
+            f"[WARN] Custom probe target '{p_tgt}' is not in queried targets {list(tmap.keys())}; "
+            f"scores written to '{p_col}' without overriding target ranking."
+        )
+        return {}, warnings
+
+    t_sha = hashlib.sha256(str(tmap[p_tgt]).encode("utf-8")).hexdigest()
+    if p_sha:
+        if p_sha == t_sha:
+            return {p_tgt: p_col}, warnings
+        warnings.append(
+            f"[WARN] Custom probe target_seq_sha256 mismatch for '{p_tgt}' "
+            f"(probe={p_sha[:12]}, queried={t_sha[:12]}); refusing to override ranking "
+            f"(scores written to '{p_col}' only)."
+        )
+        return {}, warnings
+
+    # Legacy probe bundle lacking target_seq_sha256
+    if p_tgt == "custom_ag" and not force_probe_target:
+        warnings.append(
+            f"[WARN] Legacy custom probe lacks 'target_seq_sha256' for ambiguous target 'custom_ag'; "
+            f"refusing automatic ranking override (pass --force_probe_target to override explicitly)."
+        )
+        return {}, warnings
+
+    warnings.append(
+        f"[WARN] Legacy custom probe for '{p_tgt}' lacks 'target_seq_sha256'; "
+        f"re-export with v0.2.4+ finetune_fewshot.py to enable sequence-digest verification."
+    )
+    return {p_tgt: p_col}, warnings
+
+
 def score_custom_probe(probe_bundle: dict, ab_vecs: np.ndarray) -> np.ndarray:
     """Score antibodies with a loaded few-shot probe bundle and return positive probabilities.
 
@@ -1119,14 +1934,17 @@ def fuse_dual_model_scores(
     boltz_csv: Path, chai1_csv: Path, out_csv: Path,
     sort_by: str = "auto", b2_high_thr: float = 0.60, c1_high_thr: float = 0.25,
     manifest_csv: Path | None = None,
+    strict_provenance: bool = False,
 ) -> pd.DataFrame:
     """Outer-join dual-model 50/50 rank fusion of Boltz-2.2.1 and Chai-1 v2 scores.
 
     Preserves all candidates (including single-model and failed rows), checks key uniqueness,
+    validates shared `sequence_digest` / engine `input_digest` provenance before merging,
     performs per-row mapping so mixed normal panels and `--dual_template_mode` (`_notpl`/`_tpl`)
     panels align cleanly against untemplated Chai-1 runs in the same batch, preserves a single
-    `job_id` column, separates out-of-manifest rows when `manifest_csv` is given, computes strict
-    dual-fusion columns ONLY on `BOTH_OK` rows, and records single-model fallback ranks separately.
+    `job_id` column and separate `parse_status` / `pae_status` / `fusion_status` columns,
+    separates out-of-manifest or digest-mismatched rows, computes strict dual-fusion columns
+    ONLY on `BOTH_OK` rows, and records single-model fallback ranks separately.
     """
     b2, c1 = _read_csv_preserve_ids(Path(boltz_csv)), _read_csv_preserve_ids(Path(chai1_csv))
     b2_best = "ab_ag_iptm_best" if "ab_ag_iptm_best" in b2.columns else "iptm_best"
@@ -1158,6 +1976,7 @@ def fuse_dual_model_scores(
     _check_unique_keys(c1, ["panel", "ab_key"], "chai1_csv")
 
     c1_val_cols = [c for c in c1.columns if c.startswith("c1_")]
+    c1_extra_prov = [c for c in ("chai1_config_digest",) if c in c1.columns]
     out_of_manifest_rows: list[dict] = []
 
     if manifest_csv is not None:
@@ -1175,15 +1994,38 @@ def fuse_dual_model_scores(
         else:
             mf["job_id"] = mf["job_id"].fillna(mf["panel"] + "__" + mf["ab_key"]).astype(str)
 
-        mf_keys = set(zip(mf["panel"], mf["ab_key"]))
-        b2_in_mask = [k in mf_keys for k in zip(b2["panel"], b2["ab_key"])]
-        b2_extra = b2.loc[[not x for x in b2_in_mask]]
-        for rec in b2_extra.to_dict("records"):
-            rec["out_of_manifest_source"] = "boltz2"
-            out_of_manifest_rows.append(rec)
-        b2_in = b2.loc[b2_in_mask].copy()
+        mf_by_key = {(str(r["panel"]), str(r["ab_key"])): r for r in mf.to_dict("records")}
+        b2_keep_idx: list[int] = []
+        for idx, rec in enumerate(b2.to_dict("records")):
+            k = (str(rec["panel"]), str(rec["ab_key"]))
+            mrec = mf_by_key.get(k)
+            if mrec is None:
+                rec["out_of_manifest_source"] = "boltz2"
+                rec["out_of_manifest_reason"] = "not_in_manifest"
+                out_of_manifest_rows.append(rec)
+                continue
+            mismatch_reason = None
+            for dfld in ("sequence_digest", "boltz_config_digest", "input_digest"):
+                exp_d = _norm_str_cell(mrec.get(dfld))
+                got_d = _norm_str_cell(rec.get(dfld))
+                if exp_d and got_d and got_d != exp_d:
+                    mismatch_reason = f"boltz2_{dfld}_mismatch"
+                    break
+                if strict_provenance and exp_d and not got_d:
+                    mismatch_reason = f"boltz2_missing_{dfld}"
+                    break
+            if mismatch_reason is not None:
+                rec["out_of_manifest_source"] = "boltz2"
+                rec["out_of_manifest_reason"] = mismatch_reason
+                out_of_manifest_rows.append(rec)
+                continue
+            b2_keep_idx.append(idx)
+        b2_in = b2.iloc[b2_keep_idx].copy()
 
-        b2_drop = [c for c in ("job_id", "base_panel", "template_mode", "input_name") if c in b2_in.columns and c in mf.columns]
+        b2_drop = [
+            c for c in ("job_id", "base_panel", "template_mode", "input_name", "sequence_digest", "boltz_config_digest", "input_digest")
+            if c in b2_in.columns and c in mf.columns
+        ]
         m = mf.merge(b2_in.drop(columns=b2_drop), on=["panel", "ab_key"], how="left")
     else:
         m = b2.copy()
@@ -1200,29 +2042,45 @@ def fuse_dual_model_scores(
         for idx, bp, a in zip(c1_default.index, c1_default["base_panel"], c1_default["ab_key"])
     }
 
+    has_m_seq_dig = "sequence_digest" in m.columns
+    has_c1_seq_dig = "sequence_digest" in c1.columns
     matched_c1_indices: set[int] = set()
+    rejected_c1_reasons: dict[int, str] = {}
     c1_match_idx: list[int | None] = []
-    for p, bp, tm, a in zip(m["panel"], m["base_panel"], m["template_mode"], m["ab_key"]):
+    for row_i, (p, bp, tm, a) in enumerate(zip(m["panel"], m["base_panel"], m["template_mode"], m["ab_key"])):
         hit = c1_exact.get((str(p), str(a)))
         if hit is None and str(tm) in ("notpl", "tpl"):
             hit = c1_base.get((str(bp), str(a)))
         if hit is not None:
+            exp_seq = _norm_str_cell(m.iloc[row_i]["sequence_digest"]) if has_m_seq_dig else ""
+            got_seq = _norm_str_cell(c1.iloc[hit]["sequence_digest"]) if has_c1_seq_dig else ""
+            if exp_seq and got_seq and got_seq != exp_seq:
+                rejected_c1_reasons[hit] = "chai1_sequence_digest_mismatch"
+                hit = None
+            elif strict_provenance and exp_seq and not got_seq:
+                rejected_c1_reasons[hit] = "chai1_missing_sequence_digest"
+                hit = None
+        if hit is not None:
             matched_c1_indices.add(hit)
         c1_match_idx.append(hit)
 
-    for col in c1_val_cols:
+    for col in c1_val_cols + c1_extra_prov:
         m[col] = [c1.iloc[i][col] if i is not None else np.nan for i in c1_match_idx]
+    if "input_digest" in c1.columns:
+        m["chai1_input_digest"] = [
+            _norm_str_cell(c1.iloc[i]["input_digest"]) if i is not None else "" for i in c1_match_idx
+        ]
 
-    # Handle Chai-1 rows not matched to any left row
-    unmatched_c1 = c1.loc[[i for i in range(len(c1)) if i not in matched_c1_indices]]
-    if len(unmatched_c1) > 0:
-        if manifest_csv is not None:
-            for rec in unmatched_c1.to_dict("records"):
+    # Handle Chai-1 rows not matched to any left row (or rejected by provenance mismatch)
+    unmatched_indices = [i for i in range(len(c1)) if i not in matched_c1_indices]
+    if unmatched_indices:
+        for i in unmatched_indices:
+            rec = c1.iloc[i].to_dict()
+            if manifest_csv is not None or i in rejected_c1_reasons:
                 rec["out_of_manifest_source"] = "chai1"
+                rec["out_of_manifest_reason"] = rejected_c1_reasons.get(i, "not_in_manifest")
                 out_of_manifest_rows.append(rec)
-        else:
-            extra_rows = []
-            for rec in unmatched_c1.to_dict("records"):
+            else:
                 row_d = {
                     "job_id": str(rec["job_id"]),
                     "panel": str(rec["panel"]),
@@ -1230,16 +2088,19 @@ def fuse_dual_model_scores(
                     "template_mode": str(rec["template_mode"]),
                     "ab_key": str(rec["ab_key"]),
                 }
-                for col in c1_val_cols:
+                if "sequence_digest" in rec:
+                    row_d["sequence_digest"] = rec["sequence_digest"]
+                for col in c1_val_cols + c1_extra_prov:
                     row_d[col] = rec[col]
-                extra_rows.append(row_d)
-            m = pd.concat([m, pd.DataFrame(extra_rows)], ignore_index=True)
+                if "input_digest" in rec:
+                    row_d["chai1_input_digest"] = _norm_str_cell(rec["input_digest"])
+                m = pd.concat([m, pd.DataFrame([row_d])], ignore_index=True)
 
     if out_of_manifest_rows:
         oom_csv = out_csv.with_name(out_csv.stem + "_out_of_manifest.csv")
         out_csv.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(out_of_manifest_rows).to_csv(oom_csv, index=False)
-        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest fusion row(s) -> {oom_csv}")
+        print(f"[WARN] Separated {len(out_of_manifest_rows)} out-of-manifest/mismatched fusion row(s) -> {oom_csv}")
 
     m = m.reset_index(drop=True)
     if len(m) == 0:
@@ -1249,7 +2110,21 @@ def fuse_dual_model_scores(
     else:
         m["job_id"] = m["job_id"].fillna(m["panel"].astype(str) + "__" + m["ab_key"].astype(str)).astype(str)
 
-    b2_ok = m[b2_best].notna()
+    # Coerce numeric score columns safely so corrupt text / ±inf never crashes fusion
+    for ncol in (
+        b2_best, b2_mean, b2_pae, "c1_iptm_best", "c1_iptm_mean", "c1_min_pae_best",
+        "target_ag_iptm_best", "target_ag_iptm_mean", "c1_target_iptm_best", "c1_target_iptm_mean",
+    ):
+        if ncol and ncol in m.columns:
+            vals = pd.to_numeric(m[ncol], errors="coerce")
+            vals = vals.where(np.isfinite(vals), np.nan)
+            m[ncol] = vals
+
+    b2_status_ok = (
+        ~m["parse_status"].isin(["FAILED", "MISSING", "STALE_MISMATCH"])
+        if "parse_status" in m.columns else pd.Series(True, index=m.index)
+    )
+    b2_ok = m[b2_best].notna() & b2_status_ok
     c1_ok = m["c1_iptm_best"].notna()
     both_ok = b2_ok & c1_ok
     m["fusion_status"] = np.where(
@@ -1264,6 +2139,8 @@ def fuse_dual_model_scores(
         m["dual_panel_rank_mean_50_50"] = np.nan
     if b2_pae and "c1_min_pae_best" in m.columns:
         m["dual_panel_rank_pae_50_50"] = np.nan
+    if "target_ag_iptm_mean" in m.columns and "c1_target_iptm_mean" in m.columns:
+        m["target_dual_raw_mean_50_50"] = np.nan
 
     # Compute strict dual-model fusion columns ONLY on BOTH_OK rows
     if both_ok.any():
@@ -1272,8 +2149,8 @@ def fuse_dual_model_scores(
         m.loc[both_ok, "dual_pooled_rank_50_50"] = np.round(
             0.5 * (_norm_rank_exact(sub[b2_best]) + _norm_rank_exact(sub["c1_iptm_best"])), 8
         )
-        m.loc[both_ok, "dual_panel_rank_50_50"] = np.round(
-            0.5 * (_panel_rank_exact(sub, b2_best) + _panel_rank_exact(sub, "c1_iptm_best")), 8
+        m.loc[both_ok, "dual_panel_rank_50_50"] = panel_rank_blend_50_50(
+            sub["panel"].tolist(), sub[b2_best].to_numpy(float), sub["c1_iptm_best"].to_numpy(float)
         )
         if b2_mean in m.columns and "c1_iptm_mean" in m.columns:
             both_mean = both_ok & m[b2_mean].notna() & m["c1_iptm_mean"].notna()
@@ -1282,15 +2159,23 @@ def fuse_dual_model_scores(
                 m.loc[both_mean, "dual_raw_mean_50_50"] = np.round(
                     0.5 * (sub_m[b2_mean] + sub_m["c1_iptm_mean"]), 4
                 )
-                m.loc[both_mean, "dual_panel_rank_mean_50_50"] = np.round(
-                    0.5 * (_panel_rank_exact(sub_m, b2_mean) + _panel_rank_exact(sub_m, "c1_iptm_mean")), 8
+                m.loc[both_mean, "dual_panel_rank_mean_50_50"] = panel_rank_blend_50_50(
+                    sub_m["panel"].tolist(), sub_m[b2_mean].to_numpy(float), sub_m["c1_iptm_mean"].to_numpy(float)
                 )
         if b2_pae and "c1_min_pae_best" in m.columns:
             both_pae = both_ok & m[b2_pae].notna() & m["c1_min_pae_best"].notna()
             if both_pae.any():
                 sub_p = m.loc[both_pae]
-                m.loc[both_pae, "dual_panel_rank_pae_50_50"] = np.round(
-                    0.5 * (_panel_rank_exact(sub_p, b2_pae, -1.0) + _panel_rank_exact(sub_p, "c1_min_pae_best", -1.0)), 8
+                m.loc[both_pae, "dual_panel_rank_pae_50_50"] = panel_rank_blend_50_50(
+                    sub_p["panel"].tolist(), sub_p[b2_pae].to_numpy(float), sub_p["c1_min_pae_best"].to_numpy(float),
+                    sign_a=-1.0, sign_b=-1.0,
+                )
+        if "target_ag_iptm_mean" in m.columns and "c1_target_iptm_mean" in m.columns:
+            both_tm = both_ok & m["target_ag_iptm_mean"].notna() & m["c1_target_iptm_mean"].notna()
+            if both_tm.any():
+                sub_tm = m.loc[both_tm]
+                m.loc[both_tm, "target_dual_raw_mean_50_50"] = np.round(
+                    0.5 * (sub_tm["target_ag_iptm_mean"] + sub_tm["c1_target_iptm_mean"]), 4
                 )
 
     # Explicit single-model fallback ranking column (never mixed into dual_panel_rank_50_50)
@@ -1327,8 +2212,8 @@ def fuse_dual_model_scores(
             ag_flags.append("BOTH_LOW")
     m["agreement_flag"] = ag_flags
 
-    scol = "dual_panel_rank_50_50" if (sort_by == "auto" or sort_by not in m.columns) else sort_by
-    m = m.sort_values(scol, ascending=False, na_position="last").reset_index(drop=True)
+    scol, asc = _resolve_sort_col(m, sort_by, default_col="dual_panel_rank_50_50")
+    m = m.sort_values(scol, ascending=asc, na_position="last").reset_index(drop=True)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     m.to_csv(out_csv, index=False)
 
@@ -1339,12 +2224,12 @@ def fuse_dual_model_scores(
     n_fail = int((m["fusion_status"] == "BOTH_FAILED").sum())
     cov = 100.0 * n_both / max(1, n_tot)
     print(
-        f"Dual-model fusion -> {out_csv} (sorted by {scol}) | "
+        f"Dual-model fusion -> {out_csv} (sorted by {scol} {'asc' if asc else 'desc'}) | "
         f"total={n_tot}, BOTH_OK={n_both} ({cov:.1f}%), B2_ONLY={n_b2}, C1_ONLY={n_c1}, BOTH_FAILED={n_fail}"
     )
     show = [
         c for c in [
-            "panel", "ab_key", "fusion_status", b2_best, "c1_iptm_best",
+            "panel", "ab_key", "parse_status", "pae_status", "fusion_status", b2_best, "c1_iptm_best",
             "dual_panel_rank_50_50", "fallback_rank_score", "score_source", "agreement_flag", "sticky_ab_flag",
         ] if c in m.columns
     ]
@@ -1367,6 +2252,12 @@ def main():
                     help="Directory containing custom few-shot CDRDualEncoderV3 .pt checkpoints from finetune_fewshot.py")
     ap.add_argument("--custom_probe_pkl", default=None,
                     help="Path to a few-shot probe .pkl (l2_linear_probe or adaptive_dual_proto) exported by finetune_fewshot.py")
+    ap.add_argument("--force_probe_target", action="store_true",
+                    help="Explicitly allow a legacy custom_ag probe lacking target_seq_sha256 to override target ranking")
+    ap.add_argument("--local_msa_dir", default=None,
+                    help="Directory of precomputed local Boltz .csv or .a3m MSA files matched by chain sequence (offline mode)")
+    ap.add_argument("--single_sequence_msa", action="store_true",
+                    help="Emit explicit `msa: empty` in Boltz-2 YAMLs for offline single-sequence mode (or as fallback for chains missing from --local_msa_dir)")
     ap.add_argument("--repair_fr4", action="store_true",
                     help="Opt-in conservative repair of canonical 1-bp VL J-C junction FR4 frameshifts (strict no-op on intact VL)")
     ap.add_argument("--skip_stage1", action="store_true",
@@ -1414,6 +2305,22 @@ def main():
                     help="Remove existing .yaml/.fasta files in emit dirs before writing the new batch")
     ap.add_argument("--parse_boltz_dir", default=None,
                     help="Parse Boltz-2 output directory into strict Ab<->Ag ipTM + pAE + contact CSV")
+    ap.add_argument("--prepare_boltz_dir", default=None,
+                    help="Quarantine stale/mismatched Boltz-2 job directories against --manifest_csv before running boltz predict")
+    ap.add_argument("--stamp_boltz_dir", default=None,
+                    help="Stamp _abagscreen_provenance.json sidecars into Boltz-2 job directories matching --manifest_csv")
+    ap.add_argument("--score_ag_chains", default=None,
+                    help="Optional comma-separated antigen chain IDs (e.g., 'C' or 'C,D') for target-chain-scoped columns alongside all-antigen metrics")
+    ap.add_argument("--strict_provenance", action="store_true",
+                    help="Require matching provenance sidecars and sequence/config digests during Boltz-2 parse and dual-model fusion")
+    ap.add_argument("--boltz_samples", type=int, default=None,
+                    help="Optional Boltz-2 diffusion sample count recorded in stage2_manifest.csv for config provenance")
+    ap.add_argument("--boltz_steps", type=int, default=None,
+                    help="Optional Boltz-2 sampling steps recorded in stage2_manifest.csv for config provenance")
+    ap.add_argument("--boltz_recycles", type=int, default=None,
+                    help="Optional Boltz-2 recycling steps recorded in stage2_manifest.csv for config provenance")
+    ap.add_argument("--boltz_seed", type=int, default=None,
+                    help="Optional Boltz-2 random seed recorded in stage2_manifest.csv for config provenance")
     ap.add_argument("--fuse_boltz_csv", default=None, help="Boltz-2 parsed CSV for dual-model 50/50 rank fusion")
     ap.add_argument("--fuse_chai1_csv", default=None, help="Chai-1 CSV (from run_chai1.py) for dual-model rank fusion")
     ap.add_argument("--manifest_csv", default=None,
@@ -1421,7 +2328,7 @@ def main():
     ap.add_argument("--b2_high_thr", type=float, default=0.60)
     ap.add_argument("--c1_high_thr", type=float, default=0.25)
     ap.add_argument("--sort_by", default="auto",
-                    help="Sort column (auto -> ab_ag_iptm_best / dual_panel_rank_50_50; alternatives: b2_rank_mean_pae, ab_ag_iptm_mean, ab_ag_iptm_top2, phys_rank_eq3, delta_iptm_gfp_mean, dual_raw_mean_50_50)")
+                    help="Sort column (auto -> ab_ag_iptm_best / dual_panel_rank_50_50; alternatives: b2_rank_mean_pae, ab_ag_iptm_mean, ab_ag_iptm_top2, min_sym_pae_best, target_ag_iptm_best, phys_rank_eq3, delta_iptm_gfp_mean, dual_raw_mean_50_50)")
     ap.add_argument("--sticky_mean_thr", type=float, default=0.55,
                     help="Multi-sample GFP mean ipTM threshold for HIGH_STICKY flag (default 0.55)")
     ap.add_argument("--sticky_frac_thr", type=float, default=0.50,
@@ -1432,6 +2339,25 @@ def main():
     if args.list_targets:
         list_reference_targets(resolve_ref_json(args.ref_json))
         return
+    if args.prepare_boltz_dir:
+        if not args.manifest_csv:
+            raise ValueError("--prepare_boltz_dir requires --manifest_csv.")
+        rec = reconcile_boltz_out_dir(Path(args.prepare_boltz_dir), Path(args.manifest_csv))
+        print(
+            f"Prepared Boltz-2 output dir '{args.prepare_boltz_dir}': "
+            f"reused={len(rec['reused'])}, quarantined={len(rec['quarantined'])}"
+            + (f" -> {rec['quarantine_dir']}" if rec["quarantine_dir"] else "")
+        )
+        return
+    if args.stamp_boltz_dir:
+        if not args.manifest_csv:
+            raise ValueError("--stamp_boltz_dir requires --manifest_csv.")
+        st = stamp_boltz_provenance(Path(args.stamp_boltz_dir), Path(args.manifest_csv))
+        print(
+            f"Stamped Boltz-2 provenance in '{args.stamp_boltz_dir}': "
+            f"stamped={len(st['stamped'])}, kept_existing={len(st['skipped_existing'])}, missing={len(st['missing'])}"
+        )
+        return
     if args.fuse_boltz_csv or args.fuse_chai1_csv:
         if not (args.fuse_boltz_csv and args.fuse_chai1_csv):
             raise ValueError("Provide BOTH --fuse_boltz_csv and --fuse_chai1_csv.")
@@ -1439,6 +2365,7 @@ def main():
             Path(args.fuse_boltz_csv), Path(args.fuse_chai1_csv), Path(args.out),
             sort_by=args.sort_by, b2_high_thr=args.b2_high_thr, c1_high_thr=args.c1_high_thr,
             manifest_csv=Path(args.manifest_csv) if args.manifest_csv else None,
+            strict_provenance=args.strict_provenance,
         )
         return
     if args.parse_boltz_dir:
@@ -1446,6 +2373,9 @@ def main():
             Path(args.parse_boltz_dir), Path(args.out), sort_by=args.sort_by,
             sticky_mean_thr=args.sticky_mean_thr, sticky_frac_thr=args.sticky_frac_thr,
             manifest_csv=Path(args.manifest_csv) if args.manifest_csv else None,
+            score_ag_chains=args.score_ag_chains,
+            strict_provenance=args.strict_provenance,
+            fail_on_all_failed=True,
         )
         return
     if not args.input:
@@ -1732,14 +2662,13 @@ def main():
             p_tgt = str(probe_bundle.get("target", "custom"))
             p_col = f"probe_{p_tgt}"
             out_df[p_col] = np.round(p_scores, 4)
-            if p_tgt in tmap:
-                probe_col_by_target[p_tgt] = p_col
-                print(f"Applied custom L2 probe '{args.custom_probe_pkl}' -> ranking target '{p_tgt}' by {p_col}.")
-            else:
-                print(
-                    f"[WARN] Custom L2 probe target '{p_tgt}' is not in --targets {list(tmap.keys())}; "
-                    f"scores written to column '{p_col}' without overriding target ranking."
-                )
+            probe_col_by_target, p_warns = resolve_probe_target_override(
+                probe_bundle, tmap, force_probe_target=bool(args.force_probe_target)
+            )
+            for w in p_warns:
+                print(w)
+            for tk_ov, col_ov in probe_col_by_target.items():
+                print(f"Applied custom probe '{args.custom_probe_pkl}' -> ranking target '{tk_ov}' by {col_ov}.")
 
         if len(out_df) >= 5 and len(tmap) >= 2:
             tks = list(tmap.keys())
@@ -1757,10 +2686,12 @@ def main():
             )
             for tk in tmap
         }
+        for tk, rc in rank_cols.items():
+            out_df[f"active_rank_col_{tk}"] = rc
 
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         out_df.drop(columns=["vh", "vl"]).to_csv(args.out, index=False)
-        print(f"Saved Stage-1 predictions -> {args.out} (rank_by={args.rank_by})")
+        print(f"Saved Stage-1 predictions -> {args.out} (rank_cols={rank_cols})")
 
     def _select_top(tk: str) -> pd.DataFrame:
         rcol = rank_cols.get(tk)
@@ -1769,6 +2700,14 @@ def main():
         return out_df.head(args.top_k) if (args.top_k and args.top_k > 0 and not args.skip_stage1) else out_df
 
     manifest_rows = []
+    score_chains_norm = _parse_score_ag_chains(args.score_ag_chains)
+    score_chains_str = ",".join(score_chains_norm) if score_chains_norm else "ALL"
+    boltz_run_cfg = {
+        "samples": args.boltz_samples,
+        "steps": args.boltz_steps,
+        "recycles": args.boltz_recycles,
+        "seed": args.boltz_seed,
+    }
     if args.emit_boltz_dir:
         # Validate all slugs before creating or modifying any output files
         validate_unique_job_names(out_df["name"].tolist(), source=str(args.input))
@@ -1777,8 +2716,44 @@ def main():
         if args.clean_emit_dir:
             for old_y in bd.glob("*.yaml"):
                 old_y.unlink()
+            stale_dec_mf = bd.parent / "stage2_decoys_manifest.csv"
+            if stale_dec_mf.exists():
+                stale_dec_mf.unlink()
+        local_msa_index: dict[str, tuple[Path, str]] = (
+            index_local_msa_dir(Path(args.local_msa_dir)) if args.local_msa_dir else {}
+        )
+        msa_path_map = {seq: str(p) for seq, (p, _) in local_msa_index.items()}
+        if args.local_msa_dir:
+            msa_mode = "local"
+            allow_empty_fb = bool(args.single_sequence_msa)
+        elif args.single_sequence_msa:
+            msa_mode = "empty"
+            allow_empty_fb = True
+        else:
+            msa_mode = "server"
+            allow_empty_fb = False
+
+        def _chain_msa_digests(vh_s: str, vl_s: str, ag_s: str) -> dict[str, str]:
+            if msa_mode == "server":
+                return {"mode": "server"}
+            if msa_mode == "empty":
+                return {"mode": "empty"}
+            seqs = [vh_s, vl_s] + ag_s.split("|")
+            digs = {"mode": "local+empty" if allow_empty_fb else "local"}
+            for ci, sq in enumerate(seqs):
+                hit = local_msa_index.get(sq)
+                digs[str(ci)] = hit[1] if hit is not None else "empty"
+            return digs
+
         tdir = _resolve_template_dir(args.template_dir)
         n_em, emitted_abs = 0, {}
+        gfp_enabled_effective = False
+        gfp_cif = tdir / "decoy_gfp_1ema_apo.cif"
+        if args.emit_decoy_gfp:
+            if not gfp_cif.exists():
+                print(f"[WARN] --emit_decoy_gfp skipped: missing {gfp_cif}")
+            else:
+                gfp_enabled_effective = True
         for tk, astr in tmap.items():
             tpl_cif, tpl_ids = None, None
             if not args.no_templates:
@@ -1791,78 +2766,126 @@ def main():
                     cand = tdir / fn
                     if cand.exists():
                         tpl_cif, tpl_ids = str(cand.resolve()), cids
+            tpl_sha = compute_file_sha256(tpl_cif)
             top = _select_top(tk)
+            active_rcol = rank_cols.get(tk) or ("skip_stage1" if args.skip_stage1 else "")
             for r in top.itertuples():
                 raw_name = str(r.name)
                 safe = name_to_slug[raw_name]
+                seq_dig = compute_sequence_digest(r.vh, r.vl, astr)
+                msa_digs = _chain_msa_digests(r.vh, r.vl, astr)
                 clono_extra = (
                     {"clonotype_cluster_id": str(r.clonotype_cluster_id), "clonotype_size": int(r.clonotype_size)}
                     if has_clono else {}
                 )
+                common_extra = {
+                    "sequence_digest": seq_dig,
+                    "expected_n_samples": str(args.boltz_samples) if args.boltz_samples is not None else "",
+                    "gfp_decoy_enabled": "true" if gfp_enabled_effective else "false",
+                    "score_ag_chains": score_chains_str,
+                    "stage1_rank_col": active_rcol,
+                    "msa_mode": msa_digs["mode"],
+                    "abagscreen_version": PACKAGE_VERSION,
+                    **clono_extra,
+                }
                 if args.dual_template_mode and tpl_cif:
-                    write_boltz_yaml(bd / f"{tk}_notpl__{safe}.yaml", r.vh, r.vl, astr, add_nglycans=args.add_nglycans)
+                    write_boltz_yaml(
+                        bd / f"{tk}_notpl__{safe}.yaml", r.vh, r.vl, astr,
+                        add_nglycans=args.add_nglycans,
+                        msa_map=msa_path_map, msa_mode=msa_mode, allow_empty_fallback=allow_empty_fb,
+                    )
                     write_boltz_yaml(
                         bd / f"{tk}_tpl__{safe}.yaml", r.vh, r.vl, astr,
-                        tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids, tpl_force=True, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
+                        tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids, tpl_force=True, tpl_threshold=args.template_threshold,
+                        add_nglycans=args.add_nglycans,
+                        msa_map=msa_path_map, msa_mode=msa_mode, allow_empty_fallback=allow_empty_fb,
                     )
-                    d_notpl = _compute_job_digest({
-                        "version": PACKAGE_VERSION, "panel": f"{tk}_notpl", "vh": r.vh, "vl": r.vl,
-                        "ag": astr, "tpl": None, "add_nglycans": bool(args.add_nglycans),
+                    cfg_notpl = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": f"{tk}_notpl",
+                        "tpl_sha256": None, "tpl_chains": None, "tpl_force": False, "tpl_threshold": None,
+                        "add_nglycans": bool(args.add_nglycans), "msa": msa_digs, "run_cfg": boltz_run_cfg,
                     })
-                    d_tpl = _compute_job_digest({
-                        "version": PACKAGE_VERSION, "panel": f"{tk}_tpl", "vh": r.vh, "vl": r.vl,
-                        "ag": astr, "tpl": Path(tpl_cif).name, "tpl_force": True,
-                        "tpl_threshold": float(args.template_threshold), "add_nglycans": bool(args.add_nglycans),
+                    cfg_tpl = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": f"{tk}_tpl",
+                        "tpl_sha256": tpl_sha, "tpl_chains": tpl_ids, "tpl_force": True,
+                        "tpl_threshold": float(args.template_threshold),
+                        "add_nglycans": bool(args.add_nglycans), "msa": msa_digs, "run_cfg": boltz_run_cfg,
                     })
+                    d_notpl = _compute_job_digest({"sequence_digest": seq_dig, "boltz_config_digest": cfg_notpl})
+                    d_tpl = _compute_job_digest({"sequence_digest": seq_dig, "boltz_config_digest": cfg_tpl})
                     manifest_rows.append({
                         "job_id": f"{tk}_notpl__{safe}", "panel": f"{tk}_notpl", "base_panel": tk,
                         "template_mode": "notpl", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_notpl, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
+                        "boltz_config_digest": cfg_notpl, "input_digest": d_notpl, **common_extra,
                     })
                     manifest_rows.append({
                         "job_id": f"{tk}_tpl__{safe}", "panel": f"{tk}_tpl", "base_panel": tk,
                         "template_mode": "tpl", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_tpl, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
+                        "boltz_config_digest": cfg_tpl, "input_digest": d_tpl, **common_extra,
                     })
                     n_em += 2
                 else:
                     write_boltz_yaml(
                         bd / f"{tk}__{safe}.yaml", r.vh, r.vl, astr,
                         tpl_cif=tpl_cif, tpl_chain_ids=tpl_ids,
-                        tpl_force=args.template_force, tpl_threshold=args.template_threshold, add_nglycans=args.add_nglycans,
+                        tpl_force=args.template_force, tpl_threshold=args.template_threshold,
+                        add_nglycans=args.add_nglycans,
+                        msa_map=msa_path_map, msa_mode=msa_mode, allow_empty_fallback=allow_empty_fb,
                     )
-                    d_def = _compute_job_digest({
-                        "version": PACKAGE_VERSION, "panel": tk, "vh": r.vh, "vl": r.vl, "ag": astr,
-                        "tpl": Path(tpl_cif).name if tpl_cif else None, "tpl_force": bool(args.template_force),
-                        "tpl_threshold": float(args.template_threshold), "add_nglycans": bool(args.add_nglycans),
+                    cfg_def = _compute_job_digest({
+                        "version": PACKAGE_VERSION, "panel": tk,
+                        "tpl_sha256": tpl_sha, "tpl_chains": tpl_ids if tpl_cif else None,
+                        "tpl_force": bool(args.template_force) if tpl_cif else False,
+                        "tpl_threshold": float(args.template_threshold) if tpl_cif else None,
+                        "add_nglycans": bool(args.add_nglycans), "msa": msa_digs, "run_cfg": boltz_run_cfg,
                     })
+                    d_def = _compute_job_digest({"sequence_digest": seq_dig, "boltz_config_digest": cfg_def})
                     manifest_rows.append({
                         "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
                         "template_mode": "default", "ab_key": safe, "input_name": raw_name,
-                        "input_digest": d_def, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
+                        "boltz_config_digest": cfg_def, "input_digest": d_def, **common_extra,
                     })
                     n_em += 1
                 emitted_abs[safe] = (r.vh, r.vl)
         n_dec = 0
-        if args.emit_decoy_gfp:
-            gfp_cif = tdir / "decoy_gfp_1ema_apo.cif"
-            if not gfp_cif.exists():
-                print(f"[WARN] --emit_decoy_gfp skipped: missing {gfp_cif}")
-            else:
-                gfp_seq = _extract_gfp_seq(gfp_cif)
-                for safe, (vh, vl) in emitted_abs.items():
-                    write_boltz_yaml(
-                        bd / f"DECOY_GFP__decoy_{safe}.yaml", vh, vl, gfp_seq,
-                        tpl_cif=str(gfp_cif.resolve()), tpl_chain_ids=["A"],
-                        tpl_force=True, tpl_threshold=2.0,
-                    )
-                    n_dec += 1
+        decoy_manifest_rows = []
+        if gfp_enabled_effective:
+            gfp_seq = _extract_gfp_seq(gfp_cif)
+            gfp_tpl_sha = compute_file_sha256(gfp_cif)
+            for safe, (vh, vl) in emitted_abs.items():
+                d_msa_digs = _chain_msa_digests(vh, vl, gfp_seq)
+                gfp_cfg_dig = _compute_job_digest({
+                    "version": PACKAGE_VERSION, "panel": "DECOY_GFP",
+                    "tpl_sha256": gfp_tpl_sha, "tpl_chains": ["A"], "tpl_force": True,
+                    "tpl_threshold": 2.0, "add_nglycans": False, "msa": d_msa_digs, "run_cfg": boltz_run_cfg,
+                })
+                write_boltz_yaml(
+                    bd / f"DECOY_GFP__decoy_{safe}.yaml", vh, vl, gfp_seq,
+                    tpl_cif=str(gfp_cif.resolve()), tpl_chain_ids=["A"],
+                    tpl_force=True, tpl_threshold=2.0,
+                    msa_map=msa_path_map, msa_mode=msa_mode, allow_empty_fallback=allow_empty_fb,
+                )
+                d_seq = compute_sequence_digest(vh, vl, gfp_seq)
+                decoy_manifest_rows.append({
+                    "job_id": f"DECOY_GFP__decoy_{safe}",
+                    "panel": "DECOY_GFP",
+                    "ab_key": safe,
+                    "sequence_digest": d_seq,
+                    "boltz_config_digest": gfp_cfg_dig,
+                    "input_digest": _compute_job_digest({"sequence_digest": d_seq, "boltz_config_digest": gfp_cfg_dig}),
+                    "expected_n_samples": str(args.boltz_samples) if args.boltz_samples is not None else "",
+                    "abagscreen_version": PACKAGE_VERSION,
+                })
+                n_dec += 1
         if manifest_rows:
             mf_df = pd.DataFrame(manifest_rows)
             _check_unique_keys(mf_df, ["panel", "ab_key"], "emitted stage2_manifest")
             _check_unique_keys(mf_df, ["job_id"], "emitted stage2_manifest")
             mf_out = bd.parent / "stage2_manifest.csv"
             mf_df.to_csv(mf_out, index=False)
+        if decoy_manifest_rows:
+            dec_mf_out = bd.parent / "stage2_decoys_manifest.csv"
+            pd.DataFrame(decoy_manifest_rows).to_csv(dec_mf_out, index=False)
         tmode = "DUAL(notpl+force)" if args.dual_template_mode else ("OFF" if args.no_templates else ("FORCE" if args.template_force else "SOFT"))
         print(f"Emitted {n_em} target + {n_dec} GFP decoy Boltz-2 YAMLs -> {bd}/ (templates={tmode})")
     if args.emit_chai1_dir:
@@ -1877,18 +2900,21 @@ def main():
             for r in _select_top(tk).itertuples():
                 raw_name = str(r.name)
                 safe = name_to_slug[raw_name]
+                seq_dig = compute_sequence_digest(r.vh, r.vl, astr)
                 clono_extra = (
                     {"clonotype_cluster_id": str(r.clonotype_cluster_id), "clonotype_size": int(r.clonotype_size)}
                     if has_clono else {}
                 )
                 write_chai1_fasta(cd / f"{tk}__{safe}.fasta", r.vh, r.vl, astr)
                 d_c1 = _compute_job_digest({
-                    "version": PACKAGE_VERSION, "panel": tk, "vh": r.vh, "vl": r.vl, "ag": astr,
+                    "version": PACKAGE_VERSION, "panel": tk, "sequence_digest": seq_dig,
                 })
                 c1_manifest.append({
                     "job_id": f"{tk}__{safe}", "panel": tk, "base_panel": tk,
                     "template_mode": "default", "ab_key": safe, "input_name": raw_name,
-                    "input_digest": d_c1, "abagscreen_version": PACKAGE_VERSION, **clono_extra,
+                    "sequence_digest": seq_dig, "input_digest": d_c1,
+                    "gfp_decoy_enabled": "false", "score_ag_chains": score_chains_str,
+                    "abagscreen_version": PACKAGE_VERSION, **clono_extra,
                 })
                 n_c1 += 1
         if c1_manifest and not manifest_rows:

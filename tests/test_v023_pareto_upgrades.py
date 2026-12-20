@@ -253,7 +253,7 @@ class TestV023ParetoUpgrades(unittest.TestCase):
             self.skipTest("usable bash not available on PATH")
         with tempfile.TemporaryDirectory() as td:
             r_def = subprocess.run(
-                [bash, "scripts/run_pipeline.sh", "--input", "examples/sample_antibodies.csv", "--targets", "EBV_gB", "--out_dir", f"{td}/d0", "--dry_run"],
+                [bash, "scripts/run_pipeline.sh", "--input", "examples/sample_antibodies.csv", "--targets", "EBV_gB", "--out_dir", f"{td}/d0", "--single_sequence_msa", "--dry_run"],
                 cwd=str(ROOT), capture_output=True, text=True,
             )
             self.assertEqual(r_def.returncode, 0, r_def.stderr)
@@ -267,6 +267,7 @@ class TestV023ParetoUpgrades(unittest.TestCase):
                     "--out_dir", f"{td}/d1",
                     "--repair_fr4",
                     "--custom_probe_pkl", f"{td}/probe.pkl",
+                    "--single_sequence_msa",
                     "--dry_run",
                 ],
                 cwd=str(ROOT), capture_output=True, text=True,
