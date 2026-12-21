@@ -6,9 +6,15 @@ Chai-1 v2 co-folding runner (`chai_lab==0.6.1`).
   - TorchScript cache, longest-first ordering, per-module CPU offload fallback, and resume-safe CSV output.
 """
 from __future__ import annotations
-import argparse, gc, hashlib, json, re, shutil, time
+import argparse, gc, hashlib, json, re, shutil, sys, time
 from pathlib import Path
 import numpy as np, pandas as pd
+
+try:
+    from .features import annotate_cdr_approx, compute_ab_nac_plddt
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from features import annotate_cdr_approx, compute_ab_nac_plddt
 
 CHAI1_RUNNER_VERSION = "0.2.4"
 ID_STR_COLUMNS = (
@@ -476,6 +482,114 @@ def _cif_salt_gly(cif_p: Path, check_gly: bool = True) -> tuple[float, float]:
              for x, y in ((ab_p, ag_n), (ab_n, ag_p)) if x and y)
     return sb, g85
 
+
+def _cif_ab_nac_plddt(cif_p: Path) -> tuple[float, float]:
+    """Extract approximate `(ab_nac_plddt, ab_plddt)` on `[0, 1]` from VH/VL (first two polymer chains) of a Chai-1 `.cif`."""
+    import gemmi
+
+    if not cif_p.exists():
+        return float("nan"), float("nan")
+    try:
+        st = gemmi.read_structure(str(cif_p))
+        if len(st) == 0:
+            return float("nan"), float("nan")
+        chs = [c for c in st[0] if len(list(c.get_polymer())) > 0]
+        if len(chs) < 2:
+            return float("nan"), float("nan")
+        ab_biso: list[float] = []
+        ab_cdr: list[bool] = []
+        ab_chain_lens: list[int] = []
+        for idx, ch in enumerate(chs[:2]):
+            rs = list(ch.get_polymer())
+            seq = "".join(AA3.get(r.name.upper(), "X") for r in rs)
+            cm = annotate_cdr_approx(seq, is_heavy=(idx == 0))
+            n_ch_res = 0
+            for i, r in enumerate(rs):
+                heavy = [a for a in r if a.element.name != "H"]
+                if not heavy:
+                    continue
+                ca_b = [float(a.b_iso) for a in heavy if a.name == "CA"]
+                ab_biso.append(ca_b[0] if ca_b else float(np.mean([a.b_iso for a in heavy])))
+                ab_cdr.append(bool(cm[i].sum() > 0))
+                n_ch_res += 1
+            ab_chain_lens.append(n_ch_res)
+        return compute_ab_nac_plddt(ab_biso, ab_cdr, chain_lengths=ab_chain_lens)
+    except Exception:
+        return float("nan"), float("nan")
+
+
+def _find_chai1_job_cifs(job_out_dir: Path) -> list[Path]:
+    """Locate predicted `.cif` files for one Chai-1 job, including OOM-split `s0/` and `s1/` subdirectories."""
+    if not job_out_dir.exists() or not job_out_dir.is_dir():
+        return []
+    direct = sorted(job_out_dir.glob("pred.model_idx_*.cif"))
+    if direct:
+        return direct
+    split_cifs: list[Path] = []
+    for sub_name in ("s0", "s1"):
+        sub = job_out_dir / sub_name
+        if sub.is_dir():
+            split_cifs.extend(sorted(sub.glob("pred.model_idx_*.cif")))
+    if split_cifs:
+        return split_cifs
+    return sorted(p for p in job_out_dir.rglob("*.cif") if p.is_file())
+
+
+def _is_valid_unit_float(val) -> bool:
+    if val is None:
+        return False
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.isfinite(fv) and 0.0 <= fv <= 1.0)
+
+
+def backfill_chai1_row_nac(row: dict, job_out_dir: Path) -> bool:
+    """Offline-backfill missing `c1_ab_nac_plddt_median` / `c1_ab_plddt_median` on a cached Chai-1 row from existing CIFs."""
+    need_nac = not _is_valid_unit_float(row.get("c1_ab_nac_plddt_median"))
+    need_all = not _is_valid_unit_float(row.get("c1_ab_plddt_median"))
+    if not (need_nac or need_all):
+        return False
+    cifs = _find_chai1_job_cifs(job_out_dir)
+    if not cifs:
+        return False
+    nacs, alls = [], []
+    for cp in cifs:
+        nv, av = _cif_ab_nac_plddt(cp)
+        if not np.isnan(nv):
+            nacs.append(nv)
+        if not np.isnan(av):
+            alls.append(av)
+    updated = False
+    if need_nac and nacs:
+        row["c1_ab_nac_plddt_median"] = round(float(np.median(nacs)), 4)
+        updated = True
+    if need_all and alls:
+        row["c1_ab_plddt_median"] = round(float(np.median(alls)), 4)
+        updated = True
+    return updated
+
+
+def backfill_chai1_csv_nac(out_csv: Path, out_dir: Path) -> tuple[pd.DataFrame, int]:
+    """Offline-backfill missing approximate NAC/pLDDT columns in an existing `chai1_scores.csv` from `out_dir/<job_id>/` CIFs."""
+    csv_p = Path(out_csv)
+    if not csv_p.exists() or csv_p.stat().st_size == 0:
+        raise FileNotFoundError(f"Chai-1 CSV not found or empty: {csv_p}")
+    df = pd.read_csv(csv_p, dtype={c: str for c in ID_STR_COLUMNS})
+    if "job_id" not in df.columns:
+        raise ValueError(f"Chai-1 CSV {csv_p} must contain a 'job_id' column.")
+    rows = df.to_dict("records")
+    n_updated = 0
+    for rec in rows:
+        jid = str(rec.get("job_id", "")).strip()
+        if jid and backfill_chai1_row_nac(rec, Path(out_dir) / jid):
+            n_updated += 1
+    out_df = pd.DataFrame(rows)
+    if n_updated > 0:
+        out_df.to_csv(csv_p, index=False)
+    return out_df, n_updated
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Chai-1 v2 Runner (with Boltz MSA reuse & OOM fallback)")
     ap.add_argument("--fasta_dir", default=None); ap.add_argument("--fasta", default=None)
@@ -486,11 +600,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--recycles", type=int, default=3); ap.add_argument("--steps", type=int, default=75)
     ap.add_argument("--samples", type=int, default=4); ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda:0"); ap.add_argument("--convert_msa_only", action="store_true")
+    ap.add_argument("--backfill_nac_only", action="store_true",
+                    help="Offline-backfill missing c1_ab_nac_plddt_median/c1_ab_plddt_median in --out_csv from existing --out_dir CIFs without running GPU")
     ap.add_argument("--score_ag_chains", default=None,
                     help="Optional comma-separated antigen chain IDs (e.g., 'C' or 'C,D') for target-chain-scoped columns alongside all-antigen metrics")
     ap.add_argument("--offload_modules", action="store_true",
                     help="Move TorchScript modules back to CPU after each forward call to reduce peak VRAM")
     args = ap.parse_args(argv)
+    if args.backfill_nac_only:
+        out_df, n_upd = backfill_chai1_csv_nac(Path(args.out_csv), Path(args.out_dir))
+        print(f"Backfilled Chai-1 approximate NAC/pLDDT on {n_upd}/{len(out_df)} row(s) -> {args.out_csv}")
+        return
     target_ag_chains = _parse_score_ag_chains(args.score_ag_chains)
 
     fastas = ([Path(args.fasta)] if args.fasta else []) + (sorted(Path(args.fasta_dir).glob("*.fasta")) if args.fasta_dir else [])
@@ -585,6 +705,13 @@ def main(argv: list[str] | None = None) -> None:
             flush=True,
         )
     rows = list(reusable.values())
+    n_backfilled = 0
+    for rec in rows:
+        jid = str(rec.get("job_id", "")).strip()
+        if jid and backfill_chai1_row_nac(rec, out_root / jid):
+            n_backfilled += 1
+    if n_backfilled > 0:
+        print(f"[INFO] Backfilled approximate NAC/pLDDT from existing CIFs for {n_backfilled} cached Chai-1 row(s).", flush=True)
     done = set(reusable.keys())
     if rows or (existing_df is not None and len(rows) != len(existing_df)):
         pd.DataFrame(rows).to_csv(out_csv, index=False)
@@ -635,6 +762,13 @@ def main(argv: list[str] | None = None) -> None:
         ips = [x["ip"] for x in res]; bi = int(np.argmax(ips))
         pnl, abk = split_chai1_job_id(jid)
         sb, g85 = _cif_salt_gly(Path(res[bi]["cif"]), not any(k in pnl.upper() for k in ("EBNA1","DECOY_GFP")))
+        c1_nacs, c1_plddts = [], []
+        for x in res:
+            nv, av = _cif_ab_nac_plddt(Path(x["cif"]))
+            if not np.isnan(nv):
+                c1_nacs.append(nv)
+            if not np.isnan(av):
+                c1_plddts.append(av)
         row = {
             "job_id": jid, "panel": pnl, "ab_key": abk,
             "sequence_digest": seq_digest, "chai1_config_digest": cfg_digest, "input_digest": digest,
@@ -647,6 +781,8 @@ def main(argv: list[str] | None = None) -> None:
             "c1_global_iptm_best": round(res[bi]["gip"],4), "c1_agg_best": round(max(x["agg"] for x in res),4),
             "c1_min_pae_best": round(min(x["pae"] for x in res),3), "c1_top10_pae_best": round(min(x["t10"] for x in res),3),
             "c1_min_pde_best": round(min(x["pde"] for x in res),3),
+            "c1_ab_nac_plddt_median": round(float(np.median(c1_nacs)), 4) if c1_nacs else np.nan,
+            "c1_ab_plddt_median": round(float(np.median(c1_plddts)), 4) if c1_plddts else np.nan,
             "c1_salt_bridges_best": int(sb) if not np.isnan(sb) else np.nan,
             "c1_gly_hit_85A_best": int(g85) if not np.isnan(g85) else np.nan,
             "c1_any_clash": int(any(x["clash"] for x in res)), "c1_iptm_all": ",".join(f"{v:.4f}" for v in ips),

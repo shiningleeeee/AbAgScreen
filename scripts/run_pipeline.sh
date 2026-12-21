@@ -41,6 +41,7 @@ FORCE_PROBE_TARGET=0
 CUSTOM_DUAL_DIR=""
 SCORE_AG_CHAINS=""
 SORT_BY="auto"
+FUSE_SORT_BY=""
 SKIP_STAGE1=0
 DEDUP_CLONOTYPES=0
 REPAIR_FR4=0
@@ -77,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --custom_dual_dir) CUSTOM_DUAL_DIR="$2"; shift 2 ;;
     --score_ag_chains) SCORE_AG_CHAINS="$2"; shift 2 ;;
     --sort_by) SORT_BY="$2"; shift 2 ;;
+    --fuse_sort_by) FUSE_SORT_BY="$2"; shift 2 ;;
     --skip_stage1) SKIP_STAGE1=1; shift ;;
     --dedup_clonotypes) DEDUP_CLONOTYPES=1; shift ;;
     --repair_fr4) REPAIR_FR4=1; shift ;;
@@ -99,7 +101,7 @@ while [[ $# -gt 0 ]]; do
       echo "Flags: --input CSV --targets 'T1 T2' [--custom_ag SEQ] --out_dir DIR --top_k N"
       echo "       --samples 4 --steps 75 --recycles 3 --msa_subsample 256 --seed 42"
       echo "       [--dual_template] [--add_nglycans] [--gfp_decoy] [--with_chai1]"
-      echo "       [--score_ag_chains 'C,D'] [--sort_by COL]"
+      echo "       [--score_ag_chains 'C,D'] [--sort_by COL] [--fuse_sort_by COL]"
       echo "       [--use_prod] [--custom_probe_pkl PATH] [--force_probe_target] [--custom_dual_dir DIR]"
       echo "       [--skip_stage1] [--repair_fr4] [--dedup_clonotypes] [--clonotype_h3_id 0.85]"
       echo "       [--clonotype_vh_id 0.80] [--clonotype_count_col COL]"
@@ -120,6 +122,27 @@ done
 
 if [[ -z "$INPUT" ]]; then
   echo "[ERROR] --input CSV is required (must contain columns: name, vh, vl)." >&2
+  exit 1
+fi
+
+is_dual_only_sort_col() {
+  case "$1" in
+    dual_*|target_dual_*|c1_*|fallback_rank_score) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+BOLTZ_SORT_BY="$SORT_BY"
+EFFECTIVE_FUSE_SORT_BY="${FUSE_SORT_BY:-$SORT_BY}"
+if is_dual_only_sort_col "$SORT_BY"; then
+  if [[ "$WITH_CHAI1" != "1" ]]; then
+    echo "[ERROR] --sort_by '$SORT_BY' is a dual-model/Chai-1 column and requires --with_chai1." >&2
+    exit 1
+  fi
+  BOLTZ_SORT_BY="auto"
+fi
+if [[ -n "$FUSE_SORT_BY" && "$FUSE_SORT_BY" != "auto" && "$WITH_CHAI1" != "1" ]]; then
+  echo "[ERROR] --fuse_sort_by '$FUSE_SORT_BY' requires --with_chai1." >&2
   exit 1
 fi
 
@@ -239,7 +262,7 @@ PARSE_ARGS=(src/predict_v3.py
             --parse_boltz_dir "$OUT_DIR/boltz_out"
             --out "$OUT_DIR/boltz2_scores.csv"
             --strict_provenance)
-if [[ "$SORT_BY" != "auto" ]]; then PARSE_ARGS+=(--sort_by "$SORT_BY"); fi
+if [[ "$BOLTZ_SORT_BY" != "auto" ]]; then PARSE_ARGS+=(--sort_by "$BOLTZ_SORT_BY"); fi
 if [[ -n "$SCORE_AG_CHAINS" ]]; then PARSE_ARGS+=(--score_ag_chains "$SCORE_AG_CHAINS"); fi
 if [[ -f "$OUT_DIR/stage2_manifest.csv" ]] || [[ "$DRY_RUN" == "1" ]]; then
   PARSE_ARGS+=(--manifest_csv "$OUT_DIR/stage2_manifest.csv")
@@ -279,7 +302,7 @@ if [[ "$WITH_CHAI1" == "1" ]]; then
              --fuse_chai1_csv "$OUT_DIR/chai1_scores.csv"
              --out "$OUT_DIR/dual_model_fused.csv"
              --strict_provenance)
-  if [[ "$SORT_BY" != "auto" ]]; then FUSE_ARGS+=(--sort_by "$SORT_BY"); fi
+  if [[ "$EFFECTIVE_FUSE_SORT_BY" != "auto" ]]; then FUSE_ARGS+=(--sort_by "$EFFECTIVE_FUSE_SORT_BY"); fi
   if [[ -f "$OUT_DIR/stage2_manifest.csv" ]] || [[ "$DRY_RUN" == "1" ]]; then
     FUSE_ARGS+=(--manifest_csv "$OUT_DIR/stage2_manifest.csv")
   fi

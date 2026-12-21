@@ -40,6 +40,7 @@ try:
     from .features import (
         annotate_cdr_approx,
         apply_optional_fr4_repair,
+        compute_ab_nac_plddt,
         compute_antibody_bio,
         compute_antigen_chain_bio,
         compute_cdr_physchem,
@@ -55,6 +56,7 @@ except ImportError:
     from features import (
         annotate_cdr_approx,
         apply_optional_fr4_repair,
+        compute_ab_nac_plddt,
         compute_antibody_bio,
         compute_antigen_chain_bio,
         compute_cdr_physchem,
@@ -628,11 +630,13 @@ def _inspect_cif_pae(
     pae_p: Path,
     check_glycans: bool = True,
     score_ag_chains: list[str] | None = None,
+    plddt_p: Path | None = None,
 ) -> dict:
     """Extract protein-only CDR fraction, <3.5A N/O polar contacts, <=4.0A salt bridges,
     N-X-S/T glycan-sequon collisions (<=5.5A / <=8.5A of Asn ND2), <5A epitope set,
-    protein antigen chain metadata, CIF sequence digest, and cross-interface protein-only
-    symmetric PAE (all Ag chains + optional target-chain subset) with explicit `pae_status`."""
+    protein antigen chain metadata, CIF sequence digest, non-CDR antibody pLDDT (NAC),
+    and cross-interface protein-only symmetric PAE (all Ag chains + optional target-chain subset)
+    with explicit `pae_status`."""
     import gemmi
 
     res = {
@@ -646,6 +650,8 @@ def _inspect_cif_pae(
         "ag_chain_ids": [],
         "cif_sequence_digest": "",
         "ab_lens": (0, 0),
+        "ab_nac_plddt": np.nan,
+        "ab_plddt": np.nan,
         "min_pae": np.nan,
         "top10_pae": np.nan,
         "target_min_pae": np.nan,
@@ -662,8 +668,9 @@ def _inspect_cif_pae(
             res["parse_error"] = "cif_empty_model"
             return res
         m = st[0]
-        ab_pts, ab_pol, ab_cdr = [], [], []
+        ab_pts, ab_pol, ab_cdr, ab_biso = [], [], [], []
         ab_pos, ab_neg = [], []
+        ab_chain_lens: list[int] = []
         ab_chains_found = 0
         ab_seqs: dict[str, str] = {}
         for cid, ish in (("A", True), ("B", False)):
@@ -677,14 +684,19 @@ def _inspect_cif_pae(
             seq = "".join(AA3.get(r.name.upper(), "X") for r in rs)
             ab_seqs[cid] = seq
             cm = annotate_cdr_approx(seq, ish)
+            n_ch_res = 0
             for i, r in enumerate(rs):
                 rn = r.name.upper()
-                pts = np.array([[a.pos.x, a.pos.y, a.pos.z] for a in r if a.element.name != "H"], np.float32)
+                heavy_atoms = [a for a in r if a.element.name != "H"]
+                pts = np.array([[a.pos.x, a.pos.y, a.pos.z] for a in heavy_atoms], np.float32)
                 pol = np.array([[a.pos.x, a.pos.y, a.pos.z] for a in r if a.element.name in ("N", "O")], np.float32)
                 if len(pts):
                     ab_pts.append(pts)
                     ab_pol.append(pol)
                     ab_cdr.append(bool(cm[i].sum() > 0))
+                    ca_b = [float(a.b_iso) for a in heavy_atoms if a.name == "CA"]
+                    ab_biso.append(ca_b[0] if ca_b else float(np.mean([a.b_iso for a in heavy_atoms])))
+                    n_ch_res += 1
                 if rn in POS_SALT_ATOMS:
                     for a in r:
                         if a.name in POS_SALT_ATOMS[rn]:
@@ -693,12 +705,26 @@ def _inspect_cif_pae(
                     for a in r:
                         if a.name in NEG_SALT_ATOMS[rn]:
                             ab_neg.append((a.pos.x, a.pos.y, a.pos.z))
+            ab_chain_lens.append(n_ch_res)
         if ab_chains_found < 2:
             res["parse_error"] = f"invalid_ab_chains:found={ab_chains_found}"
             return res
 
         nab = len(ab_pts)
         res["ab_lens"] = (len(ab_seqs.get("A", "")), len(ab_seqs.get("B", "")))
+        if nab > 0:
+            nac_val, all_val = float("nan"), float("nan")
+            if plddt_p is not None and plddt_p.exists():
+                try:
+                    p_arr = np.load(plddt_p)["plddt"]
+                    if p_arr.ndim == 1 and p_arr.size >= nab:
+                        nac_val, all_val = compute_ab_nac_plddt(p_arr[:nab], ab_cdr, chain_lengths=ab_chain_lens)
+                except Exception:
+                    pass
+            if np.isnan(all_val):
+                nac_val, all_val = compute_ab_nac_plddt(ab_biso, ab_cdr, chain_lengths=ab_chain_lens)
+            res["ab_nac_plddt"] = nac_val
+            res["ab_plddt"] = all_val
         nag_res = 0
         ag_chain_ids: list[str] = []
         ag_chain_spans: dict[str, tuple[int, int]] = {}
@@ -863,6 +889,8 @@ def _empty_boltz_record(
         "top10_pae_best": np.nan,
         "complex_ipde": np.nan,
         "complex_iplddt": np.nan,
+        "ab_nac_plddt_median": np.nan,
+        "ab_plddt_median": np.nan,
         "vh_vl_iptm": np.nan,
         "cdr_frac_best": np.nan,
         "n_polar_35_mean": np.nan,
@@ -969,6 +997,7 @@ def _parse_single_boltz_job(
     s_max, s_pmean, s_global = [], [], []
     s_t_max, s_t_pae, s_t_t10 = [], [], []
     s_pae, s_t10, s_cdr, s_pol, s_sb, s_g55, s_g85, s_ep = [], [], [], [], [], [], [], []
+    s_ab_nac, s_ab_plddt = [], []
     pae_statuses: list[str] = []
     model_errors: list[str] = []
     ag_prot_counts: list[int] = []
@@ -995,6 +1024,7 @@ def _parse_single_boltz_job(
             jdir / f"pae_{jid}_model_{mid_i}.npz",
             check_glycans=(not is_nuclear),
             score_ag_chains=score_ag_chains,
+            plddt_p=jdir / f"plddt_{jid}_model_{mid_i}.npz",
         )
         if insp["parse_error"]:
             model_errors.append(f"m{mid_i}:{insp['parse_error']}")
@@ -1079,6 +1109,10 @@ def _parse_single_boltz_job(
             s_pae.append(insp["min_pae"])
         if not np.isnan(insp["top10_pae"]):
             s_t10.append(insp["top10_pae"])
+        if not np.isnan(insp["ab_nac_plddt"]):
+            s_ab_nac.append(insp["ab_nac_plddt"])
+        if not np.isnan(insp["ab_plddt"]):
+            s_ab_plddt.append(insp["ab_plddt"])
 
         if score_ag_chains:
             missing_t = [ch for ch in score_ag_chains if ch not in ag_cids]
@@ -1181,6 +1215,8 @@ def _parse_single_boltz_job(
         "top10_pae_best": round(float(min(s_t10)), 2) if s_t10 else np.nan,
         "complex_ipde": round(ipde_val, 3) if ipde_val is not None else np.nan,
         "complex_iplddt": round(iplddt_val, 4) if iplddt_val is not None else np.nan,
+        "ab_nac_plddt_median": round(float(np.median(s_ab_nac)), 4) if s_ab_nac else np.nan,
+        "ab_plddt_median": round(float(np.median(s_ab_plddt)), 4) if s_ab_plddt else np.nan,
         "vh_vl_iptm": round(hl, 4) if not np.isnan(hl) else np.nan,
         "cdr_frac_best": round(float(cf_best), 3) if not np.isnan(cf_best) else np.nan,
         "n_polar_35_mean": round(float(np.nanmean(s_pol)), 1) if any(not np.isnan(v) for v in s_pol) else np.nan,
@@ -1426,6 +1462,8 @@ def parse_boltz_outputs(
     # Auxiliary within-panel diagnostic rank blends (ab_ag_iptm_best stays default sort)
     df["phys_rank_eq3"] = np.nan
     df["b2_rank_mean_pae"] = np.nan
+    df["b2_rank_iptm_nac"] = np.nan
+    df["b2_rank_iptm_pae_nac"] = np.nan
     for _, idx in df.groupby("panel").groups.items():
         valid_idx = [
             i for i in idx
@@ -1445,6 +1483,27 @@ def parse_boltz_outputs(
             r_mean = np.round((rankdata(df.loc[valid_mp, "ab_ag_iptm_mean"]) - 0.5) / len(valid_mp), 10)
             r_pae = np.round((rankdata(-df.loc[valid_mp, "min_sym_pae_best"]) - 0.5) / len(valid_mp), 10)
             df.loc[valid_mp, "b2_rank_mean_pae"] = np.round(0.5 * (r_mean + r_pae), 6)
+
+        valid_mn = [
+            i for i in idx
+            if pd.notna(df.loc[i, "ab_ag_iptm_mean"]) and pd.notna(df.loc[i, "ab_nac_plddt_median"])
+        ]
+        if len(valid_mn) >= 2:
+            r_mean_n = np.round((rankdata(df.loc[valid_mn, "ab_ag_iptm_mean"]) - 0.5) / len(valid_mn), 10)
+            r_nac = np.round((rankdata(df.loc[valid_mn, "ab_nac_plddt_median"]) - 0.5) / len(valid_mn), 10)
+            df.loc[valid_mn, "b2_rank_iptm_nac"] = np.round(0.5 * (r_mean_n + r_nac), 6)
+
+        valid_mpn = [
+            i for i in idx
+            if pd.notna(df.loc[i, "ab_ag_iptm_mean"])
+            and pd.notna(df.loc[i, "min_sym_pae_best"])
+            and pd.notna(df.loc[i, "ab_nac_plddt_median"])
+        ]
+        if len(valid_mpn) >= 2:
+            r_mean_3 = np.round((rankdata(df.loc[valid_mpn, "ab_ag_iptm_mean"]) - 0.5) / len(valid_mpn), 10)
+            r_pae_3 = np.round((rankdata(-df.loc[valid_mpn, "min_sym_pae_best"]) - 0.5) / len(valid_mpn), 10)
+            r_nac_3 = np.round((rankdata(df.loc[valid_mpn, "ab_nac_plddt_median"]) - 0.5) / len(valid_mpn), 10)
+            df.loc[valid_mpn, "b2_rank_iptm_pae_nac"] = np.round((r_mean_3 + r_pae_3 + r_nac_3) / 3.0, 6)
 
     scol, asc = _resolve_sort_col(df, sort_by, default_col="ab_ag_iptm_best")
     df = df.sort_values(scol, ascending=asc, na_position="last").reset_index(drop=True)
@@ -2110,7 +2169,7 @@ def fuse_dual_model_scores(
     else:
         m["job_id"] = m["job_id"].fillna(m["panel"].astype(str) + "__" + m["ab_key"].astype(str)).astype(str)
 
-    # Coerce numeric score columns safely so corrupt text / ±inf never crashes fusion
+    # Coerce numeric score columns safely so corrupt text / ±inf / out-of-range pLDDT never crashes fusion
     for ncol in (
         b2_best, b2_mean, b2_pae, "c1_iptm_best", "c1_iptm_mean", "c1_min_pae_best",
         "target_ag_iptm_best", "target_ag_iptm_mean", "c1_target_iptm_best", "c1_target_iptm_mean",
@@ -2119,6 +2178,11 @@ def fuse_dual_model_scores(
             vals = pd.to_numeric(m[ncol], errors="coerce")
             vals = vals.where(np.isfinite(vals), np.nan)
             m[ncol] = vals
+    for pcol in ("ab_nac_plddt_median", "ab_plddt_median", "c1_ab_nac_plddt_median", "c1_ab_plddt_median"):
+        if pcol in m.columns:
+            vals = pd.to_numeric(m[pcol], errors="coerce")
+            vals = vals.where(np.isfinite(vals) & (vals >= 0.0) & (vals <= 1.0), np.nan)
+            m[pcol] = vals
 
     b2_status_ok = (
         ~m["parse_status"].isin(["FAILED", "MISSING", "STALE_MISMATCH"])
@@ -2139,6 +2203,8 @@ def fuse_dual_model_scores(
         m["dual_panel_rank_mean_50_50"] = np.nan
     if b2_pae and "c1_min_pae_best" in m.columns:
         m["dual_panel_rank_pae_50_50"] = np.nan
+    if "ab_nac_plddt_median" in m.columns and "c1_ab_nac_plddt_median" in m.columns:
+        m["dual_panel_rank_nac_50_50"] = np.nan
     if "target_ag_iptm_mean" in m.columns and "c1_target_iptm_mean" in m.columns:
         m["target_dual_raw_mean_50_50"] = np.nan
 
@@ -2169,6 +2235,15 @@ def fuse_dual_model_scores(
                 m.loc[both_pae, "dual_panel_rank_pae_50_50"] = panel_rank_blend_50_50(
                     sub_p["panel"].tolist(), sub_p[b2_pae].to_numpy(float), sub_p["c1_min_pae_best"].to_numpy(float),
                     sign_a=-1.0, sign_b=-1.0,
+                )
+        if "ab_nac_plddt_median" in m.columns and "c1_ab_nac_plddt_median" in m.columns:
+            both_nac = both_ok & m["ab_nac_plddt_median"].notna() & m["c1_ab_nac_plddt_median"].notna()
+            if both_nac.any():
+                sub_n = m.loc[both_nac]
+                m.loc[both_nac, "dual_panel_rank_nac_50_50"] = panel_rank_blend_50_50(
+                    sub_n["panel"].tolist(),
+                    sub_n["ab_nac_plddt_median"].to_numpy(float),
+                    sub_n["c1_ab_nac_plddt_median"].to_numpy(float),
                 )
         if "target_ag_iptm_mean" in m.columns and "c1_target_iptm_mean" in m.columns:
             both_tm = both_ok & m["target_ag_iptm_mean"].notna() & m["c1_target_iptm_mean"].notna()
@@ -2328,7 +2403,7 @@ def main():
     ap.add_argument("--b2_high_thr", type=float, default=0.60)
     ap.add_argument("--c1_high_thr", type=float, default=0.25)
     ap.add_argument("--sort_by", default="auto",
-                    help="Sort column (auto -> ab_ag_iptm_best / dual_panel_rank_50_50; alternatives: b2_rank_mean_pae, ab_ag_iptm_mean, ab_ag_iptm_top2, min_sym_pae_best, target_ag_iptm_best, phys_rank_eq3, delta_iptm_gfp_mean, dual_raw_mean_50_50)")
+                    help="Sort column (auto -> ab_ag_iptm_best for --parse_boltz_dir, dual_panel_rank_50_50 for --fuse_boltz_csv; Boltz-2 parse alternatives: b2_rank_mean_pae, b2_rank_iptm_pae_nac, b2_rank_iptm_nac, ab_nac_plddt_median, ab_ag_iptm_mean, ab_ag_iptm_top2, min_sym_pae_best, target_ag_iptm_best, phys_rank_eq3, delta_iptm_gfp_mean; dual-model fusion alternatives: dual_raw_mean_50_50, dual_panel_rank_nac_50_50)")
     ap.add_argument("--sticky_mean_thr", type=float, default=0.55,
                     help="Multi-sample GFP mean ipTM threshold for HIGH_STICKY flag (default 0.55)")
     ap.add_argument("--sticky_frac_thr", type=float, default=0.50,

@@ -175,6 +175,56 @@ def annotate_cdr_approx(seq: str, is_heavy: bool = True) -> np.ndarray:
     return cdr
 
 
+def compute_ab_nac_plddt(
+    res_plddt: np.ndarray | list[float],
+    ab_cdr_mask: np.ndarray | list[bool],
+    chain_lengths: tuple[int, ...] | list[int] | None = None,
+) -> tuple[float, float]:
+    """Compute approximate `(ab_nac_plddt, ab_plddt)` on `[0, 1]` from per-residue antibody pLDDT.
+
+    Uses AbAgScreen's anchor-based approximate CDR mask (`annotate_cdr_approx`, ~95–97% non-CDR
+    Jaccard vs IMGT on public paired/VHH benchmarks) rather than external IMGT numbering.
+
+    - Auto-detects `[0, 1]` vs `[0, 100]` scale (divides by 100 when `max > 1.0 + 1e-6`).
+    - Rejects unpopulated zero B-factors (`max <= 0`), negative values, non-finite arrays,
+      length mismatches, or crystallographic B-factors (`max > 100.01`) by returning `(nan, nan)`.
+    - When `chain_lengths` is provided (e.g., `(len_vh, len_vl)`), verifies EACH chain separately
+      has at least one annotated CDR residue and at least one non-CDR framework residue so a
+      truncated/unannotated single chain is never silently folded into the framework average.
+    """
+    vals = np.asarray(res_plddt, dtype=np.float64).ravel()
+    mask = np.asarray(ab_cdr_mask, dtype=bool).ravel()
+    if vals.size == 0 or vals.size != mask.size:
+        return float("nan"), float("nan")
+    if not np.isfinite(vals).all():
+        return float("nan"), float("nan")
+    vmin = float(vals.min())
+    vmax = float(vals.max())
+    if vmin < -1e-6 or vmax <= 0.0 or vmax > 100.01:
+        return float("nan"), float("nan")
+    norm = vals / 100.0 if vmax > 1.0 + 1e-6 else vals
+    ab_plddt = float(np.mean(norm))
+
+    if chain_lengths is not None:
+        lens = [int(x) for x in chain_lengths]
+        if not lens or any(L <= 0 for L in lens) or sum(lens) != vals.size:
+            return float("nan"), float("nan")
+        nac_valid = True
+        off = 0
+        for L in lens:
+            sub_m = mask[off : off + L]
+            if not (bool(sub_m.any()) and bool((~sub_m).any())):
+                nac_valid = False
+                break
+            off += L
+    else:
+        nac_valid = bool(mask.any()) and bool((~mask).any())
+
+    non_cdr = norm[~mask]
+    ab_nac = float(np.mean(non_cdr)) if (nac_valid and non_cdr.size > 0) else float("nan")
+    return ab_nac, ab_plddt
+
+
 def compute_antibody_bio(seq: str, is_heavy: bool = True) -> np.ndarray:
     """Return [L, 33] float32 BLOSUM62 + physchem + Cys/Pro + CDR1/2/3 + rel_pos."""
     L = len(seq)
