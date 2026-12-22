@@ -4,9 +4,9 @@
 [![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 [![CI](https://github.com/shiningleeeee/AbAgScreen/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-[English](README.md) | [简体中文](README_zh.md) | [Plain-Language Guide (EN)](docs/GUIDE.md) | [通俗原理解读 (中文)](docs/GUIDE_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [Interpretation guide (EN)](docs/GUIDE.md) | [原理与结果解读（中文）](docs/GUIDE_zh.md)
 
-> **New to computational immunology?** Start with the 5-minute [Plain-Language Guide & Metric Dictionary](docs/GUIDE.md) ([中文通俗指南](docs/GUIDE_zh.md)) for how the two-stage logic works, what each CSV column means, and how to pick candidates for wet-lab testing.
+> **Reading your first results?** The [methods and interpretation guide](docs/GUIDE.md) ([中文版](docs/GUIDE_zh.md)) explains ipTM, PAE and pLDDT, works through a four-pose example and shows how to evaluate binder ranking and epitope localization separately.
 
 **AbAgScreen** is a two-stage antibody–antigen screening and 3D epitope mapping pipeline combining sequence pre-screening (paired IgBert and ESM-2 650M) with structure co-folding (Boltz-2.2.1 and optional Chai-1 v2). It includes curated reference constructs and antibody-free apo templates for Epstein–Barr virus (EBV: `gB`, `gH/gL[/gp42]`, `gp42`, `gp350`, `EBNA1`) and Chikungunya virus (CHIKV: `E3-E2-E1`), and accepts arbitrary single- or multi-chain antigens via `--custom_ag`.
 
@@ -227,8 +227,8 @@ Evaluated on 52 complexes (`26` positive / `26` negative; all 7 viral panels are
 ├── requirements/                # Portable specs and RTX 4090 pip freeze snapshots
 ├── tests/                       # Unit and regression tests (pytest -v -rs)
 ├── docs/
-│   ├── GUIDE.md                 # Plain-language overview, metric dictionary & wet-lab checklist (EN)
-│   ├── GUIDE_zh.md              # Plain-language overview, metric dictionary & wet-lab checklist (ZH)
+│   ├── GUIDE.md                 # Methods, worked example and field reference (EN)
+│   ├── GUIDE_zh.md              # Methods, worked example and field reference (ZH)
 │   └── EXPERIMENT_LOGBOOK.md    # Archival benchmark logbook + v0.2.0/v0.2.1 audit addenda
 ├── Dockerfile                   # CUDA container build (+ .dockerignore)
 └── .github/workflows/ci.yml     # CI workflow (tests, wheel install outside repo root, integrity check)

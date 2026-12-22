@@ -1,164 +1,171 @@
-# AbAgScreen Plain-Language Guide: How It Works & How to Read Results
+# AbAgScreen methods and interpretation guide
 
-[English](GUIDE.md) | [简体中文](GUIDE_zh.md) | [Back to README](../README.md)
+[English](GUIDE.md) · [简体中文](GUIDE_zh.md) · [Project overview](../README.md) · [Workflow examples](../examples/expected_workflow.md)
 
-> **Who is this guide for?**
-> If you are a wet-lab biologist, clinician, collaborator, or newcomer to computational immunology, the main README's flags and acronyms (`ipTM`, `PAE`, `NAC`, `MSA`, `apo templates`) can look intimidating. This guide skips the heavy math and explains four practical things in plain English: **what AbAgScreen actually does, why each step exists, what the output spreadsheet columns mean, and how to pick candidates for wet-lab testing.**
+**What can you infer from `ab_ag_iptm_best` = 0.84?** In at least one predicted structure, the model assigned high confidence to the relative placement of one antibody chain and one antigen chain. The value does not imply an 84% probability of binding or give an estimate of the dissociation constant (K<sub>D</sub>).
 
----
+This guide assumes familiarity with antibody experiments and introduces the structural prediction concepts needed to read the results. Use the file index below to locate a result. Section 2 explains structural confidence, and Section 3 works through the numbers behind one row of output.
 
-## 1. The Big Picture: A Two-Round Job Interview
+## 1. Define the question
 
-In antibody discovery, you often face one of two bottlenecks:
-1. You have dozens to thousands of candidate antibody sequences (heavy chain `VH` + light chain `VL`), and **expressing and testing all of them by ELISA / SPR is expensive and slow**.
-2. You already have experimentally confirmed binders, and you want to know **where on the antigen they bind (epitope mapping)**.
+| Research question | Evidence needed | What to report |
+| --- | --- | --- |
+| Which candidates should have priority for experimental testing? | A ranking for one target under comparable conditions. Evaluating it requires independent experimental labels | The number of experimentally positive candidates among the top K for a fixed testing budget |
+| Where might a confirmed binder recognize its antigen? | Antigen residues in contact with the antibody in predicted structures. Assessing accuracy requires a reference structure or independent epitope evidence | Candidate epitopes, overlap across poses and, where possible, localization error against a reference |
 
-`AbAgScreen` approaches this like a **two-round job interview**:
+A model can recover a plausible epitope for a known binder while also assigning high scores to experimental negatives. **Evaluate epitope localization and binder ranking separately.**
 
-```mermaid
-flowchart LR
-    A["Your Input<br/>Candidate antibodies (VH, VL)<br/>+ Target antigen sequence"] --> B["Round 1: Stage 1<br/>Sequence-only resume screen<br/>Scores hundreds in seconds"]
-    B -->|"Top candidates<br/>(skip if pool is small)"| C["Round 2a: Stage 2<br/>Boltz-2 3D co-folding<br/>4 independent 3D handshakes"]
-    C -->|"Optional second judge"| D["Round 2b: Cross-check<br/>Chai-1 3D co-folding<br/>Catches single-model hallucinations"]
-    C --> E["Ranked CSV tables<br/>+ 3D complex files (.cif)"]
-    D --> E
-```
+### File index
 
-- **Round 1 (Stage 1 — Sequence Screening) = Resume screening**:
-  Reads only the amino-acid text sequences using two protein language models (`IgBert` specialized in antibodies, `ESM-2` trained on general proteins). It is **very fast** (seconds for hundreds or thousands of sequences) and is used either to trim large libraries down to a shortlist, or to run target-specific few-shot adaptation once you already have a few confirmed wet-lab hits.
-- **Round 2 (Stage 2 — 3D Structure Co-Folding) = Live handshake test**:
-  Feeds each antibody together with the antigen into a 3D structure predictor (`Boltz-2`, with optional `Chai-1` cross-checking). The AI folds both proteins together in 3D space to check whether the antibody's binding fingers (**CDR loops**) form a tight, consistent interface with the antigen, producing `.cif` 3D structure files you can open in Mol*, PyMOL, or ChimeraX.
+These names follow the [standard pipeline](../scripts/run_pipeline.sh). Individual command-line tools can write to different paths.
 
----
+| File | What to look for first |
+| --- | --- |
+| `stage1_scores.csv` | Sequence scores. `active_rank_col_<target>` names the column used to rank that target. The first rows in the file need not be the highest scoring |
+| `stage2_manifest.csv` | The jobs submitted for structural prediction. Check candidate identity using `job_id` or the combination of `panel` and `ab_key` |
+| `boltz2_scores.csv` | Boltz-2 parsing status, valid sample count, antibody–antigen chain pair scores and contact summaries |
+| `chai1_scores.csv` | Optional Chai-1 results. `c1_iptm_all` lists individual sample scores |
+| `dual_model_fused.csv` | Results from the two models. Check `fusion_status` before interpreting the within-panel rank |
+| `.cif` coordinate files | Three-dimensional coordinates for each pose. The standard CSV files summarize contacts. Check the corresponding structure for individual residue positions |
 
-## 2. Why Is the Pipeline Built This Way? (The Reasoning)
+A **panel** (`panel`) groups candidates evaluated against the same target definition. For comparisons, also check the antigen construct, chain composition, template conditions and sampling settings. In field names below, `<target>` stands for the target identifier in your table.
 
-### 1. Why two stages instead of only Stage 1 or only Stage 2?
-- **Why not Stage 1 alone?**
-  Reading sequence text alone cannot "see" 3D geometry. In strict benchmarks, sequence-only models cannot tell where on an antigen a specific antibody binds, and zero-shot ranking on completely unseen targets has modest accuracy.
-- **Why not run Stage 2 on everything?**
-  3D co-folding takes roughly tens of seconds to a few minutes of GPU time per antibody. For large libraries (hundreds to thousands of clones), deduplicating near-identical sister clones (`--dedup_clonotypes`) and/or pre-filtering with Stage 1 saves substantial compute.
-- **When should you skip Stage 1 (`--skip_stage1`)?**
-  1. **Your candidate pool is already small** (e.g., tens to ~100–200 clones, or fits your GPU budget after clonotype deduplication): go straight to Stage 2 so Stage 1 cannot accidentally discard true binders;
-  2. **Your antibodies are already proven binders** and you only want 3D epitope localization: use `--skip_stage1`.
+## 2. What the models estimate
 
-### 2. Why run 4 structure samples and optionally add a second engine (Chai-1)?
-- **Guarding against lucky false positives**: 3D diffusion models are stochastic. Running only 1 prediction can occasionally jam a non-binder into a random pocket with a misleadingly high score. Sampling **4 independent poses** lets you compare the single best try (`best`), the 4-sample average (`mean`), and whether all 4 poses actually land on the same patch (`pose_jaccard`).
-- **Why cross-check with Chai-1 (`--with_chai1`)?**
-  `Boltz-2` and `Chai-1` agree much more closely on true binders than on hard non-binders. Asking two independent AI judges to fold the same complex helps filter out single-model overconfident false poses and substantially increases the odds that at least one top pose recovers the true 3D epitope.
+### Stage 1. Sequence scoring
 
-### 3. Why include "stickiness / background controls" (GFP decoy, `bg_rel_margin`, `polyreactivity_flags`)?
-Real immune repertoires contain **polyreactive ("sticky") antibodies**—often with long, aromatic, hydrophobic, or strongly positively charged CDR-H3 loops—that adhere nonspecifically to many proteins. AI models can be fooled by them too. `AbAgScreen` adds three **advisory warnings (never silent deletions)**:
-1. **Stage-1 sequence flags (`polyreactivity_flags`)**: zero-GPU checks for unusually long/aromatic, positively charged, or hydrophobic CDR-H3 loops;
-2. **Stage-1 background margin (`bg_rel_margin_*`)**: compares each antibody's score on your target against a fixed panel of unrelated background proteins to check whether the score is target-specific or universally inflated;
-3. **Stage-2 GFP decoy (`--gfp_decoy` / `--emit_decoy_gfp`)**: co-folds the antibody against an unrelated protein (GFP); if it sticks strongly to GFP too, it is flagged `HIGH_STICKY`.
+VH and VL denote the variable domains of the antibody heavy and light chains. Complementarity-determining regions (CDRs) are variable segments that often participate in antigen recognition. AbAgScreen uses IgBert and ESM-2 to extract sequence features. Two predictive models then produce scores. The default `hybrid_<target>` combines MultiSAAI-MC and CDR-DualEncoder with weights of 0.45 and 0.55, respectively.
 
-> **Why aren't GFP or background scores subtracted by default?**
-> Benchmarking showed that blindly subtracting GFP scores or background baselines can hurt accuracy on clean, non-sticky antibodies and certain targets. Therefore, default sorting stays conservative while exposing these controls side by side for inspection.
+Sequence screening reduces the number of candidates passed to the structural models. Any positives removed at this stage are lost to subsequent ranking. For example, if screening retains 12 of the original 20 positives, even perfect downstream ranking can recover at most 60% of all positives. When a run bypasses sequence screening (`--skip_stage1`), an absent sequence score should remain missing.
 
-### 4. Why do multi-chain complexes, apo templates, and glycans matter?
-- **Physiological multi-chain / trimer complexes**: Many viral proteins (such as EBV `gB`, `gH/gL/gp42`, or CHIKV `E3-E2-E1`) naturally assemble as complexes or trimers. Folding a single isolated chain exposes artificial interior surfaces that would normally be buried.
-- **Antibody-free apo templates**: An apo template provides a reference fold of the **antigen alone (with zero antibody present)**. It helps keep large or flexible antigens folded properly without leaking any epitope answer.
-- **Covalent N-glycans (`--add_nglycans`)**: Many viral surfaces carry dense sugar shields that physically block antibody access. Benchmarks showed adding glycans helps **3D epitope localization** avoid shielded sites, while slightly hurting **binary binder ranking**—so use protein-only mode for ranking, and add glycans when inspecting epitopes on heavily glycosylated targets.
+### Stage 2. Predicting complex structures
 
-### 5. What if you already have a few wet-lab hits (`n_pos >= 5`)?
-Use **few-shot adaptation** (`src/finetune_fewshot.py --strategy adaptive_dual_proto`). Without retraining the large backbone models, it uses your small set of confirmed binders and non-binders to calibrate a lightweight target-specific scorer, then re-ranks the remaining untested candidates.
+A co-folding model predicts the structures of multiple chains and their relative positions together. Each sample yields a candidate pose. The default request is 4 poses. They share a model and inputs and do not constitute 4 independent experiments. An **epitope** is the region of an antigen recognized by an antibody. A predicted contact region is a hypothesis about that epitope.
 
----
+A multiple sequence alignment (MSA) describes variation across homologous sequences. A structural template supplies a reference conformation. Even an antibody-free template can influence the prediction. Chain composition and the representation of glycans affect which surfaces are accessible in the model. Record these conditions when reporting results. For intrinsically disordered regions (IDRs), a single static pose may poorly represent the conformational ensemble. Low confidence alone cannot rule out binding.
 
-## 3. Plain-English Dictionary of Output Columns
+### Four measures of structural confidence
 
-### Table 1: Stage-1 Sequence Output (`stage1_scores.csv`)
+The Template Modeling score (TM-score) measures three-dimensional similarity to a reference structure. When the true structure is unknown, the model estimates structural accuracy. Consider three scales when reading the table. How reliable is the local geometry around one residue? How certain is the relative position of two regions? How confident is the model in the overall arrangement of different chains?
 
-| Column | Plain-English meaning | How to read it | Watch-outs |
-| :--- | :--- | :--- | :--- |
-| `hybrid_<target>` | **Default Stage-1 score** (ensemble of two sequence models) | **Higher is better** (0–1) | Not a literal binding probability; use only to rank candidates against the same target |
-| `bg_rel_margin_<target>` | Target score minus average score on unrelated background proteins | Higher means more target-specific | Helpful for spotting universally high-baseline clones; not automatically better than `hybrid_*` on every target |
-| `rel_margin_<target>` | Score advantage on this target vs other targets in the same run | Positive = prefers this target | Only present when scoring ≥ 2 targets together |
-| `clonotype_cluster_id` / `clonotype_size` | Antibody family ID / number of sister clones in that family | Spread wet-lab picks across different families | Output when `--dedup_clonotypes` is enabled |
-| `polyreactivity_flags` | Sequence-based stickiness warning | Empty is best; flags warrant caution | `LONG_AROM_H3`, `HIGH_POS_CHARGE`, `HIGH_HYDRO_H3`; advisory only |
+| Measure | Interpretation | Limitation |
+| --- | --- | --- |
+| **pLDDT** (predicted Local Distance Difference Test) | Confidence in the local geometry around a residue. Higher values indicate greater confidence | Both chains may have credible local structures while their relative positions are wrong. pLDDT does not measure thermal stability |
+| **PAE** (Predicted Aligned Error) | Expected position error at one residue, in Å, if the predicted and true structures were aligned using the local frame of another residue. Lower values indicate greater confidence in relative placement | PAE measures uncertainty in position. It cannot be read as the distance between the residues or the amplitude of molecular motion |
+| **pTM** (predicted TM-score) | Estimated agreement of the overall model with the true structure, derived from predicted alignment error distributions. Range 0–1 | Large domains can dominate the overall score even when a particular interface is uncertain |
+| **ipTM** (interface predicted TM-score) | Confidence in the relative placement of different chains. Higher values indicate greater confidence. Range 0–1 | The score provides no direct estimate of binding free energy, affinity or the probability of a positive assay |
 
----
+**How are PAE and ipTM related?** The PAE matrix retains position-specific information. Swapping the reference and evaluated residues can change the error estimate. Boltz-2 derives TM-based scores from the same predicted error distributions, assigning more weight to small errors. ipTM summarizes cross-chain information. A simple mean or reciprocal of the PAE matrix cannot reproduce it. These measures share information, so they do not provide independent confirmation.
 
-### Table 2: Stage-2 3D Co-Folding Output (`boltz2_scores.csv`)
+## 3. Reading one Boltz-2 result
 
-| Column | Plain-English meaning | How to read it | Watch-outs |
-| :--- | :--- | :--- | :--- |
-| `parse_status` / `pae_status` | Whether the 3D run and error matrix finished cleanly | **Must be `OK`** | Ignore rows marked `FAILED`, `MISSING`, or `STALE_MISMATCH` |
-| `ab_ag_iptm_best` | **Default Stage-2 sort score**: highest antibody–antigen interface confidence across the 4 samples | **Higher is better** (0–1) | Measures the single best try; on unfamiliar targets, check stability columns below too |
-| `ab_ag_iptm_mean` | **Average** interface confidence across all 4 samples | **Higher = more consistent** (0–1) | High `best` (e.g., `0.75`) with low `mean` (e.g., `0.35`) signals a noisy one-off pose |
-| `n_ge_060` / `frac_ge_060` | How many (or what fraction) of the 4 samples hit `ipTM >= 0.60` | Higher = more reproducible (4/4 is strongest) | Quick visual consistency check |
-| `min_sym_pae_best` | Best **position error** (in Å) across the antibody–antigen interface | **Lower is better** (tight interfaces are often `< 5–10 Å`) | Measures how confident the model is about the relative docking geometry |
-| `best_pair_chains` | Which chain pair drove the top score (e.g., `A-C` = heavy chain A on antigen chain C) | Verify it contacts the chain you care about | For chaperone/multi-chain targets, pass `--score_ag_chains` and inspect `target_ag_iptm_*` |
-| `pose_jaccard` | **Epitope overlap** across the 4 predicted poses | **Higher = same binding site** (0–1) | Low values (e.g., `< 0.3`) mean the 4 runs stuck to different spots on the antigen |
-| `cdr_frac_best` | Fraction of antibody interface contacts coming from the **CDR loops** | **Higher is more plausible** | Very low values indicate non-specific framework contact rather than CDR engagement |
-| `salt_bridges_best` / `n_polar_35_mean` | Count of interface salt bridges / polar contacts (e.g., H-bonds) | Higher = richer polar chemistry | Auxiliary physics descriptor only; varies strongly by target |
-| `gly_hit_55A_best` / `gly_hit_85A_best` | Number of potential antigen N-glycosylation sites near the docked pose | **Lower is better** | High values warn that native sugars may sterically block that epitope |
-| `ab_plddt_median` / `ab_nac_plddt_median` | Fold confidence of the antibody overall / its non-CDR framework (`NAC`, approximate) | Higher = cleaner predicted antibody fold | Experimental diagnostic; useful for spotting poorly folded sequences |
-| `sticky_ab_flag` / `gfp_decoy_iptm_mean` | **GFP stickiness decoy warning** | **`OK` is best**; watch out for `HIGH_STICKY` | Output when `--gfp_decoy` is enabled (`OUTLIER_1SAMPLE` = only one sample spiked) |
-| `b2_rank_mean_pae` / `b2_rank_iptm_pae_nac` | Within-target combined percentile rank blending `mean`, `PAE` (and optional `NAC`) | Closer to `1.0` = higher rank | Auxiliary diagnostic columns; default sort stays `ab_ag_iptm_best` |
+### From chain pairs to `best` and `mean`
 
----
+Consider an antibody heavy chain A, a light chain B and an antigen chain C. Global ipTM can include the A–B relationship. The pairs of interest here are A–C and B–C. For each antibody–antigen chain pair, AbAgScreen averages the available directional scores. It then takes the highest pair score for that pose. For a multichain antigen, the default calculation includes every verified antigen protein chain.
 
-### Table 3: Dual-Model Cross-Check Output (`dual_fusion.csv`, when `--with_chai1` is enabled)
+In this **illustrative example**, the chain pair columns already contain the directional averages.
 
-| Column | Plain-English meaning | How to read it | Watch-outs |
-| :--- | :--- | :--- | :--- |
-| `fusion_status` | Whether both engines completed | **`BOTH_OK` is best** | `B2_ONLY` / `C1_ONLY` means only one engine succeeded |
-| `c1_iptm_best` | Interface score from the second judge (`Chai-1`) | Higher is better within the same target | **Important: Chai-1 raw scores sit on a much lower scale than Boltz-2** (e.g., `0.30–0.45` in Chai-1 can correspond to `0.75` in Boltz-2); **never compare raw numbers directly across engines** |
-| `dual_panel_rank_50_50` | **Default dual-model rank** (converts each engine to a 0–1 within-target percentile and averages 50/50) | **Closer to `1.0` is better** | Puts Boltz-2 and Chai-1 on the same footing; populated strictly for `BOTH_OK` rows |
-| `fallback_rank_score` | Single-model fallback rank for rows where only one engine succeeded | Closer to `1.0` is better | Kept isolated so partial runs never contaminate strict dual ranks |
-| `agreement_flag` | **Did both AI judges agree?** | **`BOTH_HIGH` = top priority** | `B2_ONLY_CHECK` / `C1_ONLY_CHECK` indicates disagreement—inspect the 3D `.cif` poses |
+| Pose | A–C | B–C | Highest pair score for this pose |
+| --- | ---: | ---: | ---: |
+| 1 | 0.84 | 0.32 | 0.84 |
+| 2 | 0.35 | 0.42 | 0.42 |
+| 3 | 0.36 | 0.33 | 0.36 |
+| 4 | 0.27 | 0.38 | 0.38 |
 
----
+- `ab_ag_iptm_best` is **0.84**, with `best_pair_chains` equal to `A-C`. The Boltz-2 table sorts by this score by default.
+- `ab_ag_iptm_mean` is **0.50**, the mean of the last column. `ab_ag_iptm_top2` is **0.63**, the mean of its two highest values.
+- `n_ge_060` is **1/4**, and `frac_ge_060` is **0.25**. These fields count valid poses that reach the reporting threshold of 0.60.
 
-## 4. Honest Traffic Light: When to Trust It & When to Be Cautious
+Four scores of 0.50 would give the same mean. **The mean alone tells you neither the spread of scores nor whether the poses contact the same site.** Here, only one pose reached 0.60. That observation alone cannot establish a false positive.
 
-No computational tool is a magic bullet. Based on our multi-benchmark evaluations, here is a realistic expectation guide:
+### Do the poses contact the same region?
 
-### 🟢 Green Light (Strongest Performance)
-- **Targets with known structural context or established epitopes**: Especially **engineered / AI-designed antibody libraries, lead-antibody affinity maturation/remodeling, conditional 3D epitope mapping (`--skip_stage1`) of confirmed binders**, and the bundled EBV / CHIKV folded-domain constructs.
+`pose_jaccard` compares sets of antigen residues in contact with the antibody. The parser tracks chain identity and residue position and uses an antibody–antigen heavy-atom distance of at most 5 Å to define a contact. Jaccard similarity is the size of the intersection divided by the size of the union.
 
-### 🟡 Yellow Light (Works Best With Extra Setup)
-- **Medium-to-large natural repertoires where you already have ≥ 5 confirmed binders to the same target**: Use few-shot adaptation (`adaptive_dual_proto`) rather than relying on zero-shot Stage 1 alone.
-- **Flexible multi-subunit complexes, heavily glycosylated proteins, or intrinsically disordered regions (IDRs)**: Follow the scenario table in the main README (physiological complexes, apo templates, glycans for epitope inspection, or Stage-1 IDR window scans).
+For example, {10, 11, 12} and {11, 12, 13} on the same chain share 2 positions out of 4 distinct positions, giving **0.50**. With 4 valid poses there are 6 pairwise comparisons. The reported value is their mean. A pair with two empty sets contributes 0. The field is missing if fewer than two poses are available.
 
-### 🔴 Red Light (High False-Positive Risk — Do Not Trust One Number Alone)
-- **Elongated / multi-domain unfamiliar targets with no antibody–complex structural precedent + completely blind natural immune repertoires**:
-  In this hardest regime, zero-shot sequence scoring can sit near random, and even worse, **single-model Boltz-2 can overconfidently dock true non-binders into arbitrary pockets with `ab_ag_iptm_best > 0.7` (or even `> 0.8`)**, typically accompanied by inconsistent poses across the 4 samples (`low pose_jaccard`, much lower `mean` than `best`). For such targets, **never send a big batch to synthesis based solely on one high `ipTM`**: inspect pose consistency, GFP decoys, and Chai-1 agreement, and validate a small pilot batch first.
-- **Short naked peptides (e.g., bare 20-mers)**: Boltz-2 `ipTM` tends to saturate near `0.9+`; always match the folded experimental antigen construct where possible.
+Similar contact regions can still accommodate different antibody orientations. A low overlap can also reflect shifts in the boundaries of a single region.
 
-> **Bottom line**: Every score in `AbAgScreen` is a **prioritization tool to stretch your experimental budget**, not a replacement for wet-lab confirmation. Always calibrate decision cutoffs against ELISA, SPR, or BLI in your own assay system.
+### Do all the best values in a row describe the same pose?
 
----
+**They can come from different poses.** `best_model` identifies the pose with the highest antibody–antigen ipTM. For `min_sym_pae_best`, the parser averages the two PAE directions for each antibody–antigen residue pair, then takes the minimum across all available pairs and poses. The calculation includes pairs outside the contact region. One very low value may come from a single residue pair in a different pose. Match the model identifier to its coordinates and error matrix when interpreting an individual structure.
 
-## 5. Practical 3-Step Checklist: Picking Antibodies for Wet-Lab Validation
+## 4. Field reference
 
-Once `boltz2_scores.csv` (or `dual_fusion.csv`) finishes, follow these three steps:
+### Check data availability first
 
-1. **Step 1 — Filter out technical and stickiness red flags**
-   - Require `parse_status == OK` and `pae_status == OK`.
-   - For multi-chain antigens, check `best_pair_chains` (or `target_*` columns from `--score_ag_chains`) to make sure the antibody actually touches your target subunit rather than a helper/chaperone chain.
-   - Check `sticky_ab_flag` and `polyreactivity_flags`; treat `HIGH_STICKY` candidates skeptically.
-2. **Step 2 — Check rank *and* pose consistency**
-   - With Chai-1 enabled, prioritize top `dual_panel_rank_50_50` rows labeled `agreement_flag == BOTH_HIGH`.
-   - With Boltz-2 alone, among the top `ab_ag_iptm_best` candidates, check that **`ab_ag_iptm_mean` stays reasonably high, `min_sym_pae_best` stays low, `pose_jaccard` shows consistent binding**, and **`cdr_frac_best` confirms real CDR engagement**.
-3. **Step 3 — Preserve clonal diversity & glance at the 3D structure**
-   - Use `clonotype_cluster_id` so you do not spend your entire synthesis budget on 10 near-identical variants from one clonal family.
-   - Drag the top candidates' `.cif` files into [Mol*](https://molstar.org/viewer/), PyMOL, or ChimeraX for a 10-second sanity check: verify that the CDR tips contact an accessible exterior surface of the antigen—not a transmembrane stalk, buried oligomer interface, or heavily glycosylated dead zone.
+| Field | Interpretation |
+| --- | --- |
+| `parse_status` | `OK` indicates successful parsing. A `PARTIAL` row may still have a usable score. Check `parse_error`, `n_samples` and `n_valid_models`. `FAILED`, `MISSING` and `STALE_MISMATCH` identify failure, absent output and a mismatch with the current job, respectively |
+| `pae_status` | Reports the error matrix separately. Values include `OK`, `PARTIAL`, `MISSING`, `TRUNCATED` and `CORRUPT`. ipTM may be available even when the matrix is missing. Document coverage when reporting PAE |
+| `fusion_status` | `BOTH_OK` means both primary scores are usable for fusion. `B2_ONLY`, `C1_ONLY` and `BOTH_FAILED` identify rows with one or no usable score. Count each category separately |
 
----
+Treat computational failures as missing observations. When comparing performance, report the original cohort size, how many records each method scored, the size of the common subset and the number of positives with missing scores.
 
-## 6. Quick FAQ
+### Sequence scores and controls
 
-**Q1: Does `ab_ag_iptm_best = 0.80` mean an 80% chance of binding?**
-No. `ipTM` is a structural confidence score, not a calibrated binding probability. Typical score ranges vary dramatically across antigens (some targets sit near `0.95`, while true binders on harder targets may sit near `0.55`). Always rank candidates **within the same target panel**.
+| Field | Definition and limits |
+| --- | --- |
+| `hybrid_<target>`, `active_rank_col_<target>` | The default combined score and the name of the column actually used for ranking. Check the manifest to see which candidates reached Stage 2 |
+| `rel_margin_<target>`, `bg_rel_margin_<target>` | The target's hybrid score minus the mean for the other selected targets or for a fixed background panel, respectively. The first requires multiple targets. A positive margin shows a relative score advantage only |
+| `polyreactivity_flags` | Advisory flags based on sequence properties of the third heavy-chain CDR (CDR-H3). An empty field cannot establish experimental specificity |
+| `clonotype_cluster_id`, `clonotype_size` | Group identifier and membership count with approximate clonotype deduplication enabled. Sequence similarity alone cannot establish lineage |
 
-**Q2: Why did Boltz-2 give `0.72` while Chai-1 gave `0.32` for the same antibody?**
-The two models naturally sit on different raw numeric scales—Chai-1 raw `ipTM` values are typically much lower than Boltz-2's. That is why `dual_fusion.csv` converts each model into within-panel percentile ranks before computing `dual_panel_rank_50_50`.
+For few-shot adaptation, report the number and source of same-target labels used for adaptation. Keep members of each clonal family in the same data split and reserve test data that played no role in adaptation or model selection. Having a few positives does not guarantee better ranking of new candidates.
 
-**Q3: I only have 20–50 candidate antibodies. Should I still run Stage 1?**
-No—pass `--skip_stage1` and go straight to Stage-2 3D co-folding so Stage 1 cannot inadvertently drop true binders. Stage 1 pays off most when trimming hundreds/thousands of sequences or when paired with few-shot adaptation (`n_pos >= 5`).
+### Structural scores and diagnostics
 
-**Q4: Is a predicted 3D epitope guaranteed to be exact?**
-No. Treat predicted 3D poses as **structural hypotheses** that dramatically narrow down which domains or point mutations to test experimentally (combining Boltz-2 and Chai-1 top poses significantly improves epitope recovery over a single model), then confirm with mutagenesis, competition assays, or experimental structural biology.
+| Field | Definition and limits |
+| --- | --- |
+| `global_iptm_best`, `ab_ag_pair_mean` | The first is the maximum global ipTM. The second averages antibody–antigen pair scores within each pose, then averages across poses. Section 3's `ab_ag_iptm_mean` averages the per-pose maxima |
+| `target_ag_iptm_best`, `target_best_pair_chains` | Additional chain-specific results when `--score_ag_chains` is set. The original `ab_ag_iptm_best` still covers all antigen protein chains |
+| `top10_pae_best` | Average the 10 lowest symmetrized cross-chain PAE values in each pose, then take the smallest such average across poses. Units are Å |
+| `cdr_frac_best` | Fraction of contacting antibody residues in the highest-ipTM pose assigned to CDRs by an approximate annotation. This residue count does not measure contributions to binding energy |
+| `n_polar_35_mean`, `salt_bridges_best` | Mean number of cross-interface N/O atom pairs within 3.5 Å, and the number of oppositely charged atom pairs within 4 Å in the highest-scoring pose. Geometric counts alone cannot establish hydrogen bonding or quantify energy |
+| `gly_hit_55A_best`, `gly_hit_85A_best` | When assessed, counts of potential N-glycosylation sites near the antibody in the highest-scoring pose at 5.5 and 8.5 Å, respectively. Actual occupancy is unknown |
+| `ab_plddt_median`, `ab_nac_plddt_median` | Average pLDDT over all antibody residues or over the approximate non-CDR subset (NAC) in each pose, then take the median across available poses. Both fields use a 0–1 scale and describe local confidence in the antibody |
+| `b2_rank_mean_pae`, `b2_rank_iptm_nac`, `b2_rank_iptm_pae_nac` | Equal-weight means of within-panel percentile ranks for the indicated components. The ipTM term uses `ab_ag_iptm_mean`, the PAE term uses negative `min_sym_pae_best` and the NAC term uses `ab_nac_plddt_median`. Eligible rows can differ by score |
+| `gfp_decoy_iptm_mean`, `sticky_ab_flag` | Optional GFP control score and flag. `HIGH_STICKY` indicates that a control rule fired. `OUTLIER_1SAMPLE` indicates a high maximum below the criteria for the previous flag. `NO_DECOY` means the control is unavailable. These flags cannot establish polyreactivity |
+
+### Interpreting two models together
+
+Boltz-2 and Chai-1 can have different raw score distributions. Within each panel, the software ranks `ab_ag_iptm_best` and `c1_iptm_best` separately among `BOTH_OK` rows. Ranks start at 1 for the lowest score, with average ranks for ties. Each rank becomes `(rank − 0.5) / number of candidates`. The mean of these two values is `dual_panel_rank_50_50`.
+
+For example, ascending ranks of 10 and 8 among 10 eligible candidates give **(0.95 + 0.75) / 2 = 0.85**. This score depends on the comparison set. Adding or removing candidates can change it even if the raw scores stay fixed.
+
+- `fallback_rank_score` provides a separate ranking that allows a single-model fallback. Check `score_source` to identify the source. Only rows with two usable scores receive a strict dual rank.
+- `BOTH_HIGH` in `agreement_flag` indicates that both raw scores reached their respective thresholds. The defaults are Boltz-2 ≥ 0.60 and Chai-1 ≥ 0.25. The flag does not compare the predicted contact sites or establish experimental binding.
+
+## 5. Evaluating performance
+
+### Ranking under a testing budget
+
+AUROC estimates the probability that a randomly selected positive ranks above a randomly selected negative, with half credit for ties. If only K candidates can be tested, also report **Precision@K** (the proportion of positives in the top K) and **Recall@K** (the proportion of all positives recovered in the top K). With P positives among N candidates, random selection of K candidates yields `K × P / N` expected hits.
+
+The [GRAND_52 ranking evaluation](../results/tables/grand52_cluster_bootstrap_audit.json) covers 7 panels, 52 pairs and 26 antibody clusters. There are 26 positive and 26 negative labels, including constructed mismatched controls. On comparable within-panel ranks, Boltz-2 achieved an AUROC of **0.6598** and the equal-weight ensemble achieved **0.6820**. The difference was **+0.0222**, with a paired antibody-cluster bootstrap 95% confidence interval of **[−0.0985, +0.1545]**. This interval includes zero, so the data do not establish a consistent benefit from combining models.
+
+### Epitope localization for confirmed binders
+
+The [epitope evaluation table](../results/tables/grand52_epitope_head_to_head.csv) compares predicted and reference contact residues for 19 known positive structures. Precision is the fraction of predicted residues in the reference set. Recall is the fraction of reference residues recovered. F1 is their harmonic mean.
+
+| Criterion for recovering the reference site at F1 ≥ 0.40 | Structures meeting the criterion |
+| --- | ---: |
+| Highest-scoring Boltz-2 pose only | 3/19 |
+| Highest-scoring Chai-1 pose only | 4/19 |
+| Either model's highest-scoring pose, inspecting two poses | 6/19 |
+| Best match in hindsight across four poses per model, accepting either model | 12/19 |
+
+The last row asks whether sampling ever recovered the reference site. Selecting the best match requires knowing the reference, so 12/19 cannot estimate the success rate of picking one pose prospectively. The F1 threshold here applies only to localization.
+
+## 6. Reporting checklist
+
+- State the question, antigen construct, software version, template and MSA conditions, and requested and valid sample counts.
+- Distinguish the original pool, shortlisted candidates, technical failures, untested candidates and experimental negatives. Identify the ranking panel, score column and tie rule.
+- Include model and chain identifiers with contact assignments. Separate computational inferences, experimental support and unresolved questions.
+
+**Example wording** — “Across four valid poses, the highest antibody–antigen chain pair ipTM was 0.84 and the mean of the four maxima was 0.50. One pose reached 0.60. The highest score came from chains A–C. Binding and epitope location remain unverified.”
+
+### Further reading
+
+- [EMBL-EBI course on structure prediction](https://www.ebi.ac.uk/training/online/courses/alphafold/) and [Boltz output definitions](https://github.com/jwohlwend/boltz/blob/main/docs/prediction.md)
+- Implementation details for [scoring and fusion](../src/abagscreen/predict_v3.py), [antibody features](../src/abagscreen/features.py) and [Chai-1 result parsing](../src/abagscreen/run_chai1.py)
