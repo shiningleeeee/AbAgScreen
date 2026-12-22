@@ -4,7 +4,9 @@
 [![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 [![CI](https://github.com/shiningleeeee/AbAgScreen/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-[English](README.md) | [简体中文](README_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [通俗原理解读 (中文)](docs/GUIDE_zh.md) | [Plain-Language Guide (EN)](docs/GUIDE.md)
+
+> **不熟计算免疫学 / 第一次看结果表？** 推荐先花 5 分钟看 [通俗原理与结果解读指南（中文）](docs/GUIDE_zh.md)（[English Guide](docs/GUIDE.md)），用大白话讲清两阶段逻辑、每列指标含义和湿实验挑单步骤。
 
 **AbAgScreen** 是一套结合序列初筛与 3D 结构共折叠的抗体–抗原筛选和表位定位流程。Stage 1 使用配对 `IgBert` 与 `ESM-2 650M` 进行快速序列排序，Stage 2 调用 `Boltz-2.2.1`（可选搭配 `Chai-1 v2`）进行复合物共折叠与界面评估。仓库内置了 EBV（`gB`、`gH/gL[/gp42]`、`gp42`、`gp350`、`EBNA1`）和 CHIKV（`E3-E2-E1`）的参考抗原序列及无抗体 apo 模板，也可通过 `--custom_ag` 输入任意单链或多链抗原。
 
