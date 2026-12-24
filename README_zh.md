@@ -4,7 +4,7 @@
 [![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 [![CI](https://github.com/shiningleeeee/AbAgScreen/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-[English](README.md) | [简体中文](README_zh.md) | [原理与结果解读（中文）](docs/GUIDE_zh.md) | [Interpretation guide (EN)](docs/GUIDE.md)
+[English](README.md) | [简体中文](README_zh.md) | [原理与结果解读（中文）](docs/GUIDE_zh.md) | [Interpretation guide (EN)](docs/GUIDE.md) | [IgDesign 评估](docs/IGDESIGN_BENCHMARK_zh.md)
 
 > **第一次阅读结果表？** [原理与结果解读指南](docs/GUIDE_zh.md)（[English](docs/GUIDE.md)）介绍 ipTM、PAE 和 pLDDT，通过四个构象的算例解释 CSV 字段，并分别说明如何评估结合排序与表位定位。
 
@@ -110,6 +110,10 @@ bash scripts/run_pipeline.sh \
 ---
 
 ## 基准结果摘要
+
+> **IgDesign 五面板开发集评估** · 在相同的 113 个验证名额下，序列与 Boltz-2 联合排序命中 **55** 个阳性，加入 ESMFold2 后命中 **61** 个（48.67% → 53.98%）。四个面板有增益，FXI 从 11/14 降至 8/14。ESMFold2 仅用于此次离线评估，尚未在独立队列验证。发布版默认设置不变。
+>
+> [查看逐面板结果与适用范围](docs/IGDESIGN_BENCHMARK_zh.md) · [下载七种方案的汇总表](results/tables/igdesign_reranking.csv)
 
 完整实验记录、逐面板明细与 `v0.2.0`/`v0.2.1` 复核审计见 [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md)、`results/tables/v3_default_hybrid_audit.json` 与 `results/tables/grand52_cluster_bootstrap_audit.json`。
 

@@ -4,7 +4,7 @@
 [![Python 3.11 | 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 [![CI](https://github.com/shiningleeeee/AbAgScreen/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-[English](README.md) | [简体中文](README_zh.md) | [Interpretation guide (EN)](docs/GUIDE.md) | [原理与结果解读（中文）](docs/GUIDE_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [Interpretation guide (EN)](docs/GUIDE.md) | [原理与结果解读（中文）](docs/GUIDE_zh.md) | [IgDesign benchmark](docs/IGDESIGN_BENCHMARK.md)
 
 > **Reading your first results?** The [methods and interpretation guide](docs/GUIDE.md) ([中文版](docs/GUIDE_zh.md)) explains ipTM, PAE and pLDDT, works through a four-pose example and shows how to evaluate binder ranking and epitope localization separately.
 
@@ -123,6 +123,10 @@ bash scripts/run_pipeline.sh \
 ---
 
 ## Benchmarks
+
+> **IgDesign development benchmark** · With the same 113 assay slots across five panels, sequence + Boltz-2 recovered **55** positives. Adding ESMFold2 recovered **61** (48.67% → 53.98%). Four panels improved, while FXI fell from 11/14 to 8/14. ESMFold2 was evaluated offline. Independent validation is pending and release defaults are unchanged.
+>
+> [Panel results and limits](docs/IGDESIGN_BENCHMARK.md) · [All seven rankings (CSV)](results/tables/igdesign_reranking.csv)
 
 Detailed experimental provenance, per-panel tables, and the `v0.2.0` cluster-bootstrap addendum are recorded in [docs/EXPERIMENT_LOGBOOK.md](docs/EXPERIMENT_LOGBOOK.md).
 

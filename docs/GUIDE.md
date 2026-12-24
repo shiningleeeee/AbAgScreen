@@ -142,6 +142,8 @@ For example, ascending ranks of 10 and 8 among 10 eligible candidates give **(0.
 
 AUROC estimates the probability that a randomly selected positive ranks above a randomly selected negative, with half credit for ties. If only K candidates can be tested, also report **Precision@K** (the proportion of positives in the top K) and **Recall@K** (the proportion of all positives recovered in the top K). With P positives among N candidates, random selection of K candidates yields `K × P / N` expected hits.
 
+In the [five-panel IgDesign development benchmark](./IGDESIGN_BENCHMARK.md), the three-way ranking selected 61 positives in 113 slots. Pooled Precision@K was **61/113 = 53.98%**. There were 128 positives across the original panels, so end-to-end Recall@K was **61/128 = 47.66%**. Only 86 positives passed the first screen. Using 86 as the denominator would measure recovery conditional on reaching the reranking step.
+
 The [GRAND_52 ranking evaluation](../results/tables/grand52_cluster_bootstrap_audit.json) covers 7 panels, 52 pairs and 26 antibody clusters. There are 26 positive and 26 negative labels, including constructed mismatched controls. On comparable within-panel ranks, Boltz-2 achieved an AUROC of **0.6598** and the equal-weight ensemble achieved **0.6820**. The difference was **+0.0222**, with a paired antibody-cluster bootstrap 95% confidence interval of **[−0.0985, +0.1545]**. This interval includes zero, so the data do not establish a consistent benefit from combining models.
 
 ### Epitope localization for confirmed binders
